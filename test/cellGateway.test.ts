@@ -117,6 +117,9 @@ test('reject invalid digests, request keys, counts and vectors before starting a
   const stroke = trajectory.strokes[0]
   for (const invalid of [
     { ...body, root: 'other' }, { ...body, pointsSha256: 'bad' },
+    ...[null, [], [0, 1], [1, 2, 3, 4], [true, 0, 1], ['100', 20, 30], [0, NaN, 1], { x: 1, y: 2, z: 3 }]
+      .map(parkFlange => ({ ...body, parkFlange })),
+    { ...body, parkFlange: [600, 0, 1450], extra: 'unknown' },
     { ...body, trajectory: { ...trajectory, generation: {} } },
     { ...body, trajectory: { ...trajectory, point_count: 10001 } },
     { ...body, trajectory: { stroke_count: 501, point_count: 1002, strokes: Array(501).fill(stroke) } },
@@ -134,6 +137,7 @@ test('planner has fixed arguments, JSON stdin and a sanitized last error line', 
   const run = childProcess.spawn
   const scripts = [
     "process.stdin.pipe(process.stdout)",
+    "process.stdin.pipe(process.stdout)",
     "console.error('ignored'); console.error('轨迹不可达'); process.exitCode = 1",
     "console.error('/private/delivery/config.json'); process.exitCode = 1",
     "console.log('not JSON')",
@@ -142,6 +146,8 @@ test('planner has fixed arguments, JSON stdin and a sanitized last error line', 
   const result = await plan(body)
   assert.equal(result.status, 200)
   assert.deepEqual(await result.json(), body)
+  const configured = { ...body, parkFlange: [604.5, -80, 0] }
+  assert.deepEqual(await (await plan(configured)).json(), configured)
   assert.deepEqual(mock.mock.calls[0].arguments.slice(0, 2), ['fixture-python', ['-B', 'bridge/plan.py', root]])
   assert.deepEqual(await (await plan(body)).json(), { error: '轨迹不可达' })
   const hidden = await plan(body)

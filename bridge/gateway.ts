@@ -123,15 +123,20 @@ async function readPlan(req: IncomingMessage) {
   function exact(x: unknown, keys: string[]): x is Obj {
     return object(x) && Object.keys(x).length === keys.length && keys.every(k => Object.hasOwn(x, k))
   }
-  if (!exact(input, ['trajectory', 'pointsSha256']) || typeof input.pointsSha256 !== 'string' ||
+  const required = ['trajectory', 'pointsSha256']
+  if (!(exact(input, required) || exact(input, [...required, 'parkFlange'])) || typeof input.pointsSha256 !== 'string' ||
       !/^[a-f0-9]{64}$/.test(input.pointsSha256)) throw invalid
+  const parkFlange = input.parkFlange
+  if (parkFlange !== undefined && (!Array.isArray(parkFlange) || parkFlange.length !== 3 || !parkFlange.every(Number.isFinite))) {
+    throw new Failure(400, '首选泊位需要三个有限的法兰坐标，单位 mm')
+  }
   const t = input.trajectory
   if (!exact(t, ['stroke_count', 'point_count', 'strokes']) || !Array.isArray(t.strokes) ||
       t.strokes.length > 500 || typeof t.point_count !== 'number' || t.point_count > 10_000 ||
       !t.strokes.every(s => exact(s, ['positions_mm', 'aim']))) throw invalid
   try {
     const trajectory = parseTrajectory({ ...t, generation: { completed: true, forced_close: false, decode_error: null } })
-    return { trajectory, pointsSha256: input.pointsSha256 }
+    return { trajectory, pointsSha256: input.pointsSha256, parkFlange }
   } catch { throw invalid }
 }
 

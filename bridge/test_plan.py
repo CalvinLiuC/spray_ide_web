@@ -56,6 +56,10 @@ class TestBridge(unittest.TestCase):
                 prepared = plan.request(p, root)
                 self.assertNotIn("scene", prepared)
                 self.assertTrue(prepared["generation"]["completed"])
+                for invalid in (None, [1, 2], [1, True, 2], [0, "1", 2], [0, 0, float("inf")]):
+                    with self.assertRaisesRegex(ValueError, "泊位"):
+                        plan.request(dict(p, parkFlange=invalid), root)
+                self.assertEqual(plan.request(dict(p, parkFlange=[600, 0, 1450]), root), prepared)
                 p["trajectory"]["strokes"][0]["aim"][0] = [0, 0, 0]
                 with self.assertRaisesRegex(ValueError, "单位向量"):
                     plan.request(p, root)
@@ -127,11 +131,30 @@ class TestBridge(unittest.TestCase):
             self.assertTrue(any("网格相交" in item for item in issues))
         else:
             self.assertTrue(any("未检查" in item for item in result["screening"]))
+        park = result["park"]
+        self.assertEqual(park["source"], "search")
+        self.assertGreaterEqual(park["workpieceMm"], 30)
+        self.assertGreaterEqual(park["selfMm"], 25)
+        self.assertEqual(len(result["transitions"]), len(result["segments"]) - 1)
+        for seg in result["segments"]:
+            for side in ("entry", "exit"):
+                if side not in seg:
+                    continue
+                path = seg[side]
+                self.assertGreaterEqual(len(path), 2)
+                for x, y in zip(path[0 if side == "entry" else -1], park["joints"], strict=True):
+                    self.assertAlmostEqual(x, y)
+                endpoint = seg["samples"][0 if side == "entry" else -1]["joints"]
+                for x, y in zip(path[-1 if side == "entry" else 0], endpoint, strict=True):
+                    self.assertAlmostEqual(x, y)
         for item in result["transitions"]:
             i = item["boundary"]
             changed = result["segments"][i-1]["angle"] != result["segments"][i]["angle"]
             self.assertEqual(item["mode"] == "angle", changed)
             self.assertEqual(len(item["waypoints"]), int(item["mode"] == "retreat"))
+            if changed and result["collisionChecked"]:
+                self.assertIn("exit", result["segments"][i-1])
+                self.assertIn("entry", result["segments"][i])
 
 
 if __name__ == "__main__":

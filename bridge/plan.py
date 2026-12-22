@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+from time import monotonic
 
 sys.dont_write_bytecode = True
 os.environ["OPENBLAS_NUM_THREADS"] = "1"
@@ -30,6 +31,11 @@ def request(raw, root):
     cloud = root / "docs/spray-api-v1/examples/points.npy"
     if hashlib.sha256(cloud.read_bytes()).hexdigest() != CHAIR_SHA:
         raise ValueError("交付物中的 Chair_00072 点云摘要不匹配")
+    if "parkFlange" in raw:
+        value = raw["parkFlange"]
+        if not (isinstance(value, list) and len(value) == 3 and
+                all(type(v) in (int, float) and math.isfinite(v) for v in value)):
+            raise ValueError("泊位法兰需要三个有限的毫米坐标")
     data = raw.get("trajectory")
     if not isinstance(data, dict):
         raise ValueError("缺少轨迹")
@@ -163,14 +169,23 @@ def flange_parts(core):
     return assembly
 
 
-def transfers(core, segments, cache, screening):
+def transfers(core, segments, cache, screening, scene, configured=None, use_fcl=False, deadline=None):
     from capsule_collision import ArmClearance
     import numpy as np
     from transition_planner import plan_transitions
+    if __package__:
+        from .parking import StationBounds, choose_park
+        from .routes import Routes
+    else:
+        from parking import StationBounds, choose_park
+        from routes import Routes
 
     kin = core.kin()
     engine = ArmClearance(kin, tool_parts=flange_parts(core), cache=cache)
     tree = engine.make_tree(core.load_scan())  # already rotated by mount_yaw_deg
+    origin = np.asarray(segments[0]["origin"])
+    station_bounds = StationBounds(scene)
+    routes = Routes(core, engine, tree, origin, station_bounds, use_fcl)
     qs = [np.radians([s["joints"] for s in seg["samples"]]) for seg in segments]
     angles = [seg["angle"] for seg in segments]
     ends = []
@@ -178,16 +193,36 @@ def transfers(core, segments, cache, screening):
         position, rot = kin.fk(path[-1])
         ends.append((position, rot, rot[:, 2]))
     waypoints, report = plan_transitions(qs, angles, ends, kin, engine, tree, core.rz,
-                                        np.asarray(segments[0]["origin"]), margin=core.COLLISION_MARGIN)
+                                        origin, margin=core.COLLISION_MARGIN)
+    for item in report:
+        i = item["boundary"]
+        item["waypoints"] = waypoints.get(i, [])
+        if item["mode"] in ("direct", "retreat"):
+            path = [qs[i-1][-1], *np.radians(item["waypoints"]), qs[i][0]]
+            # RobotSim has already screened these exact edges against the workpiece.
+            if not all(routes.edge(a, b, core.rz(angles[i]), check_work=False) for a, b in zip(path, path[1:])):
+                item.update(mode="park", waypoints=[])
+        if item["mode"] == "park":
+            item["min_clear"] = None  # the rejected direct edge is not the park path
     direct = sum(item["mode"] == "direct" for item in report)
     retreat = sum(item["mode"] == "retreat" for item in report)
-    park = sum(item["mode"] == "park" for item in report)
-    screening.append(f"同角度段间仅做工件间隙粗筛，直连 {direct}、退枪 {retreat}、"
-                     f"待补泊位路径 {park}。换位 {len(report)-direct-retreat-park} 处未规划")
-    return [dict(item, waypoints=waypoints.get(item["boundary"], [])) for item in report]
+    returns = sum(item["mode"] == "park" for item in report)
+    screening.append(f"同角度直连 {direct}、退枪 {retreat}、需经泊位 {returns}，"
+                     f"换角 {len(report)-direct-retreat-returns} 处")
+    park = choose_park(core, engine, tree, origin, configured, station=station_bounds)
+    if park is None:
+        screening.append("未找到通过采样检查的泊位，跳过回泊和换角路径")
+        return report, None
+    source = {"configured": "指定泊位", "default": "交大预设", "search": "首选泊位未通过，已自动搜索"}[park["source"]]
+    screening.append(f"{source}。每 5° 采样一圈，最小工件间隙下界 {park['workpieceMm']:.1f} mm，"
+                     f"工装自间隙下界 {park['selfMm']:.1f} mm")
+    routes.attach(segments, qs, report, park, screening, deadline)
+    return report, park
 
 
 def run(root, raw):
+    # Leave time to serialize partial results before the gateway's 300 s kill.
+    deadline = monotonic() + 280
     model = request(raw, root)
     station_input = station(root)
     sys.path.insert(0, str(root / "robotsim/validation"))
@@ -236,13 +271,17 @@ def run(root, raw):
             by_id[key].append(dict(position=pose["position_mm"], quaternion=pose["quaternion_xyzw"],
                                     joints=np.degrees(q).tolist(), point=point, issues=flags))
         try:
-            transitions = transfers(core, segments, cache, screening)
+            transitions, park = transfers(core, segments, cache, screening, scene, raw.get("parkFlange"), tested, deadline)
         except Exception as exc:
-            transitions = []
+            transitions, park = [], None
+            for segment in segments:
+                segment.pop("entry", None)
+                segment.pop("exit", None)
             screening.append(f"段间过渡未检查（{type(exc).__name__}）")
-        screening.append("未验证段间整机碰撞、转台转动、连续扫掠及动力学，禁止下发")
+        screening.append("转场仅做离散间隙筛查，未验证段间整机网格、连续扫掠及动力学，禁止下发")
         return dict(segments=segments, retained=meta["represented_points"], sourceCount=meta["source_points"],
                     screening=screening, maxError=meta["max_tcp_residual_mm"], collisionChecked=tested,
+                    **({"park": park} if park else {}),
                     transitions=transitions, mountYawDeg=scene["turntable_installation"]["mount_yaw_deg"],
                     tcpOffset=replay.T_FLANGE_TOOL3[:3, 3].tolist())
 
