@@ -52,7 +52,7 @@ export interface Pose {
   cell?: {
     segment: string
     joints: number[]
-    boundary?: 'direct' | 'retreat' | 'park' | 'angle' | 'unchecked'
+    boundary?: 'direct' | 'retreat' | 'park' | 'angle' | 'unchecked' | 'toPark' | 'rotate' | 'fromPark'
     waypoints?: number[][]
   }
 }

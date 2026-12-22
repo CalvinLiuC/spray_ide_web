@@ -155,7 +155,8 @@ function integrate(motion: Motion, stepMs: number, emit: (p: Vec3, a: Vec3, dt: 
     if (dt <= 0) throw new Error('运动时间须严格递增')
     if (prev.sprayOn && dt > 0) {
       duration += dt
-      const wanted = Math.max(1, Math.ceil(dt * 1000 / stepMs))
+      // A preceding transfer may make exactly one step read as 1.000000000000001.
+      const wanted = Math.max(1, Math.ceil(dt * 1000 / stepMs - 1e-9))
       requested += wanted
       intervals.push({ start: prev.time, seconds: dt, wanted })
     }

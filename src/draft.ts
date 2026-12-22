@@ -1,10 +1,11 @@
 import { parseTrajectory } from './inference.ts'
 import { parseRobot } from './robot.ts'
+import type { CellConfig, NativePlan } from './cell.ts'
 import type { RobotSpec } from './robot.ts'
 import type { Cloud, DepositionSettings, Motion, MotionSettings, Trajectory, Vec3 } from './types.ts'
 
 export interface SprayDraft {
-  station?: { mode: 'chair-1700'; config: import('./cell.ts').CellConfig; plan?: import('./cell.ts').NativePlan }
+  station?: { mode: 'chair-1700'; config: CellConfig; parkFlange?: Vec3; plan?: NativePlan }
   schema: 'spray-draft/1'
   cloudSha: string
   frameId: string
@@ -60,7 +61,7 @@ function deposition(raw: unknown): DepositionSettings {
 
 /** Restore editable inputs only. Derived motion, checks, review and service
  * provenance in an imported file cannot establish a trusted local result. */
-export function readDraft(raw: unknown, cloud: Cloud, frameId: string): SprayDraft {
+export function readDraft(raw: unknown, cloud: Cloud, frameId: string, config?: CellConfig): SprayDraft {
   if (!record(raw) || raw.schema !== 'spray-draft/1') throw new Error('请选择 spray-draft/1 草稿')
   if (raw.cloudSha !== cloud.sha || !/^[a-f0-9]{64}$/.test(cloud.sha)) {
     throw new Error('点云摘要不匹配，请先导入保存草稿时使用的 NPY 文件')
@@ -70,6 +71,20 @@ export function readDraft(raw: unknown, cloud: Cloud, frameId: string): SprayDra
   }
   if (typeof raw.workpieceId !== 'string' || !raw.workpieceId.trim() || Array.from(raw.workpieceId).length > 256) {
     throw new Error('草稿工件标识无效')
+  }
+  let station: SprayDraft['station']
+  if (config || raw.station !== undefined) {
+    if (!config || !record(raw.station) || raw.station.mode !== 'chair-1700' ||
+        config.pointsSha256 !== cloud.sha || raw.meshSha !== config.workpieceSha256) {
+      throw new Error('草稿工位或网格不匹配，请先切换到对应工位')
+    }
+    // Retain the active installation. A previous search result is never a user preference.
+    station = { mode: 'chair-1700', config }
+    const park = raw.station.parkFlange
+    if (park !== undefined) {
+      if (!Array.isArray(park) || park.length !== 3) throw new Error('草稿泊位需要三个法兰坐标')
+      station.parkFlange = [finite(park[0], '泊位 X'), finite(park[1], '泊位 Y'), finite(park[2], '泊位 Z')]
+    }
   }
   const path = raw.trajectory
   if (!record(path)) throw new Error('草稿缺少原始轨迹')
@@ -84,7 +99,7 @@ export function readDraft(raw: unknown, cloud: Cloud, frameId: string): SprayDra
     schema: 'spray-draft/1', cloudSha: cloud.sha, frameId, workpieceId: raw.workpieceId,
     source: '本地草稿', trajectory: structuredClone(trajectory),
     settings: settings(raw.settings), deposition: deposition(raw.deposition),
-    robot: record(raw.station) && raw.station.mode === 'chair-1700' ? undefined : parseRobot(raw.robot),
+    ...(station ? { station } : { robot: parseRobot(raw.robot) }),
   }
 }
 

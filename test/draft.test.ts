@@ -43,6 +43,30 @@ test('绑定 NPY 和工件系，仅还原可编辑输入，不沿用任何外部
   assert.ok(planMotion(loaded.trajectory, loaded.settings).duration > 0)
 })
 
+test('工位草稿恢复首选法兰位置，使用当前配置并丢弃历史泊位和规划结果', () => {
+  const config: NonNullable<SprayDraft['station']>['config'] = {
+    robot: 'GR6100-1700-1', distance: 1400, height: 876, riser: 1050, mountYaw: -90,
+    origin: [1400, 0, 303.5], tcp: [-25, -1, 206], pointsSha256: cloud.sha, workpieceSha256: 'a'.repeat(64),
+  }
+  const station = {
+    mode: 'chair-1700', config: { robot: 'forged' }, parkFlange: [600.3, 0, -70],
+    plan: { park: { source: 'search', flange: [450, 200, 1250] } },
+  }
+  const raw = { ...draft, station, meshSha: config.workpieceSha256 }
+  const restored = readDraft(raw, cloud, frame, config)
+  station.parkFlange[0] = 999
+  assert.deepEqual(restored.station, { mode: 'chair-1700', config, parkFlange: [600.3, 0, -70] })
+  assert.equal(restored.robot, undefined)
+  const previous = { ...raw, station: { mode: station.mode, plan: station.plan } }
+  assert.equal(readDraft(previous, cloud, frame, config).station?.parkFlange, undefined)
+  for (const parkFlange of [null, [], [1, 2], [0, 1, 2, 3], ['600', 0, 0], [0, Infinity, 0], [0, NaN, 1]]) {
+    assert.throws(() => readDraft({ ...raw, station: { ...station, parkFlange } }, cloud, frame, config), /泊位/)
+  }
+  assert.throws(() => readDraft(raw, cloud, frame), /工位/)
+  assert.throws(() => readDraft(draft, cloud, frame, config), /工位/)
+  assert.throws(() => readDraft({ ...raw, meshSha: 'other' }, cloud, frame, config), /网格/)
+})
+
 test('拒绝错配的点云、工件坐标系、未知格式、缺失工件和无效轨迹', () => {
   assert.throws(() => readDraft(null, cloud, frame), /spray-draft/)
   assert.throws(() => readDraft({ ...draft, schema: 'spray-draft/2' }, cloud, frame), /spray-draft/)

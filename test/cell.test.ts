@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { timeCell } from '../src/cell.ts'
+import { requestPlan, timeCell } from '../src/cell.ts'
 import type { CellConfig, NativePlan } from '../src/cell.ts'
 import { exportEps, sampleMotion } from '../src/motion.ts'
 import { simulate } from '../src/deposition.ts'
@@ -50,7 +50,8 @@ test('编排采用工件局部 TCP，按执行顺序保留映射，并独立跟�
   assert.deepEqual(via.cell?.joints,[20,-4,0,0,0,0])
   const gap = sampleMotion(motion,(p3.time+p4.time)/2)
   assert.equal(gap.sprayOn,false)
-  assert.ok(Math.abs(gap.externalAxisDeg - 45) < 1e-9)
+  assert.equal(gap.externalAxisDeg, p3.externalAxisDeg)
+  assert.equal(p4.externalAxisDeg, 90)
   assert.deepEqual(gap.position,p3.position)
   assert.equal(motion.poses.at(-1)?.sprayOn,false)
   assert.throws(() => exportEps(motion), /变位机/)
@@ -79,4 +80,131 @@ test('阻止错误工位、失配工具及损坏的原生执行段进入回放',
   const broken = plan()
   broken.segments[2].samples[0].joints[3] = NaN
   assert.throws(() => run(broken))
+})
+
+function withPark() {
+  const native = plan()
+  const joints = [0, -5, -20, 0, 0, 0]
+  native.park = { source: 'default', flange: [900, 140, 745], joints, workpieceMm: 56, selfMm: 89 }
+  for (const s of native.segments) {
+    s.entry = [[...joints], [0, -5, -10, 0, 0, 0], [...s.samples[0].joints]]
+    s.exit = [[...s.samples.at(-1)!.joints], [...joints]]
+  }
+  return native
+}
+
+test('泊位请求只在手动填写时发送有限三维法兰坐标', async t => {
+  const requests: Record<string, unknown>[] = []
+  t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
+    requests.push(JSON.parse(String(init.body)))
+    return Response.json(plan())
+  })
+  const signal = new AbortController().signal
+  await requestPlan(config, source, signal)
+  await requestPlan(config, source, signal, [650, 0, 820])
+  await assert.rejects(requestPlan(config, source, signal, [650, NaN, 820]), /泊位/)
+  assert.deepEqual(requests, [
+    { trajectory: source, pointsSha256: config.pointsSha256 },
+    { trajectory: source, pointsSha256: config.pointsSha256, parkFlange: [650, 0, 820] },
+  ])
+})
+
+test('首尾经过泊位，换角仅转台移动，分组与风险记录落在喷涂段', () => {
+  const native = withPark()
+  const parked = native.park!.joints
+  native.segments[2].samples[0].issues.push('测试风险')
+  const { motion, unplanned, report, groups } = timeCell(config, source, native, 100)
+  const { poses } = motion
+  assert.equal(unplanned, 0)
+  assert.equal(poses[0].time, 0)
+  assert.deepEqual(poses[0].cell!.joints, parked)
+  assert.equal(poses[0].cell!.boundary, 'fromPark')
+  assert.equal(poses.at(-2)!.cell!.boundary, 'toPark')
+  assert.deepEqual(poses.at(-1)!.cell!.joints, parked)
+  assert.equal(poses.at(-1)!.time, motion.duration)
+  assert.equal(poses.at(-1)!.sprayOn, false)
+  assert.ok(poses.every((p, i) => !i || p.time > poses[i - 1].time))
+  assert.ok(poses.every(p => !p.cell!.boundary || !p.sprayOn))
+  assert.deepEqual(sampleMotion(motion, poses[1].time / 2).cell!.joints, [0, -5, -15, 0, 0, 0])
+  const index = poses.findIndex(p => p.cell!.boundary === 'rotate')
+  assert.equal(poses[index - 1].cell!.boundary, 'toPark')
+  assert.equal(poses[index + 1].cell!.boundary, 'fromPark')
+  assert.equal(poses[index + 1].externalAxisDeg, 90)
+  for (const fraction of [0, .25, .5, .75, 1]) {
+    const q = sampleMotion(motion, poses[index].time + fraction * 2)
+    assert.deepEqual(q.cell!.joints, parked)
+    assert.equal(q.sprayOn, false)
+    assert.ok(Math.abs(q.externalAxisDeg - fraction * 90) < 1e-9)
+  }
+  assert.equal(report.samples.length, source.point_count)
+  assert.deepEqual(report.samples[4].issues, ['测试风险'])
+  assert.deepEqual(groups.map(g => g.start), [report.samples[0].time, report.samples[4].time])
+  for (const group of groups) {
+    const first = sampleMotion(motion, group.start)
+    assert.equal(first.sprayOn, true)
+    assert.equal(first.externalAxisDeg, group.angle)
+    assert.equal(sampleMotion(motion, group.start - .0001).sprayOn, false)
+  }
+})
+
+test('同角度泊位衔接不引入转台动作或额外沉积采样', () => {
+  const native = withPark()
+  native.transitions![0] = { boundary: 1, mode: 'park', min_clear: 0, waypoints: [] }
+  const { motion, unplanned } = timeCell(config, source, native, 100)
+  assert.equal(unplanned, 0)
+  assert.equal(motion.poses.filter(p => p.cell!.boundary === 'rotate').length, 1)
+  assert.equal(motion.poses.filter(p => p.cell!.boundary === 'toPark').length, 3)
+  assert.equal(motion.sprayLength, 15)
+  const cloud = new Float32Array([0, 0, 0, 20, 0, 0])
+  const params = { width: 120, range: 200, threshold: .1, stepMs: 50 }
+  const reference = simulate(timeCell(config, source, plan(), 100).motion, cloud, params)
+  const actual = simulate(motion, cloud, params)
+  assert.equal(actual.frames, 3)
+  assert.equal(reference.frames, 3)
+  assert.deepEqual(actual.values, reference.values)
+})
+
+test('进退路径缺失仅跳过对应关枪区间，仍在泊位完成换角', () => {
+  for (const missing of ['exit', 'entry', 'both']) {
+    const native = withPark()
+    if (missing !== 'entry') delete native.segments[1].exit
+    if (missing !== 'exit') delete native.segments[2].entry
+    const { motion, unplanned } = timeCell(config, source, native, 100)
+    assert.equal(unplanned, 1)
+    const gaps = motion.poses.filter(p => p.cell!.boundary === 'unchecked')
+    assert.equal(gaps.length, missing === 'both' ? 2 : 1)
+    for (const gap of gaps) {
+      const inside = sampleMotion(motion, gap.time + .25)
+      assert.equal(inside.sprayOn, false)
+      assert.equal(inside.externalAxisDeg, gap.externalAxisDeg)
+      assert.deepEqual(inside.cell!.joints, gap.cell!.joints)
+    }
+    const rotate = motion.poses.find(p => p.cell!.boundary === 'rotate')!
+    assert.deepEqual(sampleMotion(motion, rotate.time + 1).cell!.joints, native.park!.joints)
+  }
+  const partial = withPark()
+  delete partial.segments[0].entry
+  delete partial.segments[2].exit
+  assert.equal(timeCell(config, source, partial, 100).unplanned, 2)
+})
+
+test('拒绝非法泊位、超限关节和未衔接的首尾路径', () => {
+  const edits: ((x: NativePlan) => void)[] = [
+    x => { x.park!.workpieceMm = Infinity },
+    x => { x.park!.workpieceMm = 29.99 },
+    x => { x.park!.selfMm = 24.99 },
+    x => { x.park!.joints[1] = 136 },
+    x => { x.park!.flange[0] = NaN },
+    x => { x.segments[0].entry![0][0] = -2 },
+    x => { x.segments[2].entry![1][2] = -66 },
+    x => { x.segments[2].entry![1][4] = Infinity },
+    x => { x.segments[2].entry!.at(-1)![0] = 4 },
+    x => { x.segments[1].exit![0][0] = 33 },
+    x => { x.segments[2].exit = [] },
+  ]
+  for (const edit of edits) {
+    const native = withPark()
+    edit(native)
+    assert.throws(() => timeCell(config, source, native, 100), /泊位/)
+  }
 })

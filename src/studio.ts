@@ -40,7 +40,7 @@ export function mountSpray(root: HTMLElement, options: StudioOptions = {}) {
     info.hidden = !sample
     if (!sample) return
     const status = document.createElement('strong')
-    status.textContent = '最近采样 ' + sample.time.toFixed(2) + ' s · ' +
+    status.textContent = (station ? '关节姿态 ' : '最近采样 ') + sample.time.toFixed(2) + ' s · ' +
       (sample.issues.length ? sample.issues.join('、') : '候选关节角')
     status.classList.toggle('warning', sample.issues.length > 0)
     info.replaceChildren(status)
@@ -63,11 +63,34 @@ export function mountSpray(root: HTMLElement, options: StudioOptions = {}) {
   let robot = demoRobot, report: RobotReport | undefined
   let station: CellConfig | undefined, native: NativePlan | undefined
   let arrangement: ReturnType<typeof timeCell> | undefined
-  let cached: { path: Trajectory; plan: NativePlan } | undefined
+  let cached: { path: Trajectory; parkKey?: string; plan: NativePlan } | undefined
   let deposit: Deposit | undefined, estimate = false, heat = false, focus = -1
   let busy: AbortController | undefined, disposed = false, toastTimer = 0
   const toast = $('#toast')
   const dialog = $<HTMLDialogElement>('dialog')
+  const parkSettings = $<HTMLDetailsElement>('#parkSettings')
+  const parkInputs = ['X', 'Y', 'Z'].map(axis => $<HTMLInputElement>('#park' + axis))
+  function preferredPark(): Vec3 | undefined {
+    if (parkInputs.every(el => !el.value && !el.validity.badInput)) return
+    const invalid = parkInputs.find(el => !Number.isFinite(el.valueAsNumber))
+    if (invalid) {
+      parkSettings.open = true
+      invalid.focus()
+      throw new Error('请填写完整的泊位法兰 X、Y、Z，或将三项全部留空')
+    }
+    return [parkInputs[0].valueAsNumber, parkInputs[1].valueAsNumber, parkInputs[2].valueAsNumber]
+  }
+  function setPark(value?: Vec3) {
+    parkInputs.forEach((el, i) => { el.value = value ? String(value[i]) : '' })
+    parkSettings.open = !!value
+  }
+  for (const el of parkInputs) el.oninput = () => {
+    cached = undefined
+    if (motion || deposit) {
+      invalidateMotion()
+      refresh()
+    }
+  }
 
   function note(message: string, error = false, lasting = false) {
     clearTimeout(toastTimer)
@@ -210,7 +233,7 @@ export function mountSpray(root: HTMLElement, options: StudioOptions = {}) {
     const v = (p: Vec3) => p.map(n => n.toFixed(1)).join(', ')
     $('#trackInfo').textContent = strand ? '起点  ' + v(strand.positions_mm[0]) + '\n终点  ' + v(strand.positions_mm.at(-1)!) : ''
     if (motion) {
-      const match = motion.poses.find(p => p.stroke === i)
+      const match = motion.poses.find(p => p.stroke === i && (!station || p.sprayOn))
       player.seek(match?.time ?? 0)
       if (station && !match && i >= 0) note('该源轨迹没有编入当前工位方案', true)
     }
@@ -258,6 +281,12 @@ export function mountSpray(root: HTMLElement, options: StudioOptions = {}) {
     $('#angleGroups').hidden = !arrangement
     $('#angleGroups').replaceChildren()
     $('#nativeReport').hidden = !native
+    const park = native?.park
+    const parkSources = { configured: '用户指定', default: '交大预设', search: '自动搜索' }
+    $('#parkResult').hidden = !native
+    $('#parkResult').textContent = park ? '实际泊位 · ' + parkSources[park.source] +
+      '\n法兰 XYZ（mm）  ' + park.flange.map(v => Number(v.toFixed(3))).join(' / ') :
+      native ? '泊位不可用，已跳过首尾进退枪与换位。请查看检查复核。' : ''
     if (station) {
       $('#robotName').textContent = 'GR6100-1700-1 · Tool3 · 四工位分度'
       stats($('#layout'), [
@@ -285,8 +314,8 @@ export function mountSpray(root: HTMLElement, options: StudioOptions = {}) {
       stats($('#motionStats'), [
         ['执行段', String(native.segments.length)],
         ['直接保留源点', native.retained + ' / ' + native.sourceCount],
-        ['喷涂段位姿', fmt(motion.poses.length)],
-        ['未规划转场', String(arrangement.unplanned)],
+        ['喷涂段位姿', fmt(report!.samples.length)],
+        ['缺少路径的转场', String(arrangement.unplanned)],
         ['风险采样', String(problems.length)],
       ])
       $('#nativeReport').textContent = native.screening.join('\n')
@@ -306,7 +335,7 @@ export function mountSpray(root: HTMLElement, options: StudioOptions = {}) {
       ['FCL 网格检查', native.collisionChecked ? '已采样' : '未完成'],
       ['风险采样', String(problems.length)],
       ['最大 TCP 残差', native.maxError.toFixed(3) + ' mm'],
-      ['未规划转场', String(arrangement.unplanned)],
+      ['缺少路径的转场', String(arrangement.unplanned)],
     ])
     $('#issues').replaceChildren()
     for (const issue of problems) {
@@ -323,7 +352,7 @@ export function mountSpray(root: HTMLElement, options: StudioOptions = {}) {
     }
     $('#review').textContent = [
       motion ? '运动记录已生成' : '待编排运动',
-      native ? '仅检查段内，换位和整机扫掠待核验' :
+      native ? '段内与转场均需复核，整机连续扫掠待核验' :
         report ? '离散逆解与包围盒粗筛' + (problems.length || report.skipped ? '存在待查项' : '未发现异常') : '待检查运动',
       deposit && !estimate ? '已按当前时序计算相对沉积' : '待按当前时序复算沉积',
       '实机碰撞与膜厚验收未完成',
@@ -340,6 +369,7 @@ export function mountSpray(root: HTMLElement, options: StudioOptions = {}) {
       controls.set()
     }
     cloud = value
+    setPark()
     $('#job').hidden = true
     frame.value = frameId.trim()
     workpieceId = 'scan-' + value.sha.slice(0, 24)
@@ -472,7 +502,8 @@ export function mountSpray(root: HTMLElement, options: StudioOptions = {}) {
   action('plan', async () => {
     if (station) {
       const config = station, path = trajectory!, speed = controls.motion().speed
-      const message = 'RobotSim 正在编排并检查碰撞…'
+      const parkFlange = preferredPark(), parkKey = parkFlange?.join(',')
+      const message = 'RobotSim 正在编排轨迹、检查泊位与过渡路径…'
       return run(message, async signal => {
         closeDocks()
         const started = performance.now()
@@ -481,14 +512,15 @@ export function mountSpray(root: HTMLElement, options: StudioOptions = {}) {
         }, 1000)
         let answer: NativePlan
         try {
-          answer = cached?.path === path ? cached.plan : await requestPlan(config, path, signal)
+          answer = cached?.path === path && cached.parkKey === parkKey
+            ? cached.plan : await requestPlan(config, path, signal, parkFlange)
         } finally {
           window.clearInterval(timer)
         }
         signal.throwIfAborted()
         const timed = timeCell(config, path, answer, speed)
         invalidateMotion()
-        cached = { path, plan: answer }
+        cached = { path, parkKey, plan: answer }
         arrangement = timed
         native = answer
         motion = timed.motion
@@ -583,7 +615,7 @@ export function mountSpray(root: HTMLElement, options: StudioOptions = {}) {
       source, trajectory: trajectory!,
       settings: station ? { ...controls.motion(), tcpOffset: station.tcp, clearance: 0 } : controls.motion(),
       deposition: controls.deposition(),
-      station: station ? { mode: 'chair-1700', config: station, plan: native } : undefined,
+      station: station ? { mode: 'chair-1700', config: station, parkFlange: preferredPark(), plan: native } : undefined,
       robot: station ? undefined : robot, motion, meshSha: meshSha || undefined, receipt, diagnostics, review,
     }
   }
@@ -613,16 +645,15 @@ export function mountSpray(root: HTMLElement, options: StudioOptions = {}) {
   })
   pick('open', '.json', f => run('读取草稿…', async signal => {
     const raw = JSON.parse(await f.text())
-    const restored = readDraft(raw, cloud!, frame.value.trim())
+    const restored = readDraft(raw, cloud!, frame.value.trim(), station)
     signal.throwIfAborted()
-    if (station && (raw.station?.mode !== 'chair-1700' || raw.meshSha !== station.workpieceSha256) ||
-        !station && !restored.robot) throw new Error('草稿工位或网格不匹配，请先切换到对应工位')
     setPath(restored.trajectory, restored.source)
     if (!raw.meshSha || raw.meshSha !== meshSha) {
       mesh = undefined
       meshName = meshSha = ''
     }
     controls.set(restored.settings, restored.deposition)
+    setPark(restored.station?.parkFlange)
     workpieceId = restored.workpieceId
     robot = restored.robot ?? demoRobot
     refresh(true)

@@ -184,13 +184,11 @@ export function createScene(element: HTMLElement, showSample: (sample?: RobotRep
     if (station) {
       const { config, assets, model, work } = station
       const state = pose?.cell
-      const gap = ['park', 'angle', 'unchecked'].includes(state?.boundary ?? '') &&
-        !data?.robot?.samples.some(sample => sample.time === pose?.time)
       gun.group.visible = false
       assets.visible = !data?.deposit
       model.grid(!!data?.layers.grid)
       if (assets.visible) {
-        model.pose(state?.joints ?? [0,0,0,0,0,0], pose?.externalAxisDeg ?? 0, config.origin, !!data?.layers.arm && !gap)
+        model.pose(state?.joints ?? [0,0,0,0,0,0], pose?.externalAxisDeg ?? 0, config.origin, !!data?.layers.arm)
       } else {
         work.position.set(0,0,0)
         work.quaternion.identity()
@@ -201,7 +199,13 @@ export function createScene(element: HTMLElement, showSample: (sample?: RobotRep
         gun.cone.quaternion.fromArray(pose.quaternion).multiply(new T.Quaternion().setFromAxisAngle(new T.Vector3(1,0,0), -Math.PI/2))
       }
       const records = data?.robot?.samples
-      const currentSample = records && pose && !gap && assets.visible ? nearest(records, pose.time) : undefined
+      let currentSample = records && pose && assets.visible ? nearest(records, pose.time) : undefined
+      // The spray audit has no samples between strokes. Show the replay joints
+      // there, while keeping the exact endpoint available for risk navigation.
+      if (currentSample && pose && state && !pose.sprayOn && currentSample.time !== pose.time) {
+        const missing = ['park', 'angle', 'unchecked'].includes(state.boundary ?? '')
+        currentSample = { time: pose.time, joints: state.joints, links: [], issues: missing ? ['缺少过渡路径'] : [] }
+      }
       if (currentSample !== lastSample) {
         lastSample = currentSample
         showSample(currentSample)

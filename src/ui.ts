@@ -96,7 +96,10 @@ export function fields($: Query, invalidate: (depositOnly: boolean) => void) {
 }
 
 const steps = { transfer: '关枪转移', approach: '进枪', retract: '退枪', spray: '喷涂', dwell: '停留' }
-const cuts = { direct: '关节直连', retreat: '退枪过渡', angle: '转台换位演示', park: '缺少泊位路径', unchecked: '转场未规划' }
+const cuts = {
+  direct: '关节直连', retreat: '退枪过渡', toPark: '退枪回泊位', rotate: '泊位换角', fromPark: '从泊位进枪',
+  angle: '缺少泊位路径', park: '缺少泊位路径', unchecked: '缺少路径 · 跳过',
+}
 export function createPlayer($: Query, move: (p?: Pose) => void) {
   const slider = $<HTMLInputElement>('#time'), play = $<HTMLButtonElement>('#play')
   const rate = $<HTMLSelectElement>('#rate')
@@ -110,7 +113,7 @@ export function createPlayer($: Query, move: (p?: Pose) => void) {
       (elapsed === motion?.duration ? '已结束' : caption) + (p.sprayOn ? ' · 开枪' : ' · 关枪') : ''
     if (p?.cell) {
       $('#indexAngle').textContent = '转台 ' + Number(p.externalAxisDeg.toFixed(1)) + '° · ' +
-        (p.cell.boundary ? caption : '执行段 ' + p.cell.segment)
+        (elapsed === motion?.duration ? '已结束' : p.cell.boundary ? caption : '执行段 ' + p.cell.segment)
       $('#angleGroups').querySelectorAll<HTMLButtonElement>('button').forEach(el =>
         el.classList.toggle('active', Number(el.dataset.angle) === p.externalAxisDeg))
     }

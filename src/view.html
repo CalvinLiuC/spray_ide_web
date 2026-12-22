@@ -83,6 +83,15 @@
           <h3>GR6100-1700-1 · Tool3</h3>
           <div class="stats" id="layout"></div>
           <p class="note" id="toolInfo"></p>
+          <details id="parkSettings">
+            <summary>首选泊位（可选）</summary>
+            <div class="fields">
+              <label>法兰 X<input id="parkX" type="number" step="any" data-lock></label>
+              <label>法兰 Y<input id="parkY" type="number" step="any" data-lock></label>
+              <label>法兰 Z<input id="parkZ" type="number" step="any" data-lock></label>
+            </div>
+            <p class="note">机器人基座系，单位 mm。三项留空时使用交大预设。首选泊位未通过检查时自动搜索其他位置。</p>
+          </details>
         </section>
         <h3>运动参数</h3>
         <div id="motionFields" class="fields"></div>
@@ -96,9 +105,10 @@
         <button class="primary full" id="plan" data-lock><i data-i="Route"></i><span>编排运动</span></button>
         <div id="angleGroups" hidden></div>
         <div class="stats" id="motionStats"></div>
+        <p class="note" id="parkResult" hidden></p>
         <button class="outline full" id="toDeposit"><i data-i="ChartNoAxesCombined"></i>进入沉积仿真</button>
         <p class="note" data-virtual>过渡采用关枪直线预览，未经现场避碰验证。</p>
-        <p class="note" id="gapInfo" hidden>转台分度时仅演示工件旋转。无已规划过渡时隐藏机械臂，转场时长仅用于回放。</p>
+        <p class="note" id="gapInfo" hidden>转台分度时机械臂保持泊位。缺少过渡路径时关枪停帧，随后跳至下一已知姿态，不做插值。转场时长仅供演示，禁止下发。</p>
       </section>
       <section class="pane" hidden>
         <h3>工件表面</h3>

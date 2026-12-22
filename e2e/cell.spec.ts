@@ -1,7 +1,8 @@
 import { test, expect } from '@playwright/test'
 import { readFile } from 'node:fs/promises'
+import type { Pose } from '../src/types.ts'
 
-test('交大椅子工位使用本地原生编排、四角度回放、网格检查和相对沉积', async ({ page }) => {
+test('交大椅子工位使用本地原生编排、四角度回放、网格检查和相对沉积', async ({ page }, info) => {
   test.skip(process.env.TEST_SPRAYBOT !== '1', '需要本机交付物、Python 依赖和 FCL')
   test.setTimeout(360000)
   const faults: string[] = []
@@ -17,8 +18,10 @@ test('交大椅子工位使用本地原生编排、四角度回放、网格检�
   await page.locator('#plan').click()
   const response = await answer
   if (!response.ok()) throw new Error((await response.text()).slice(0, 320))
+  console.log((await response.json()).screening.slice(-5).join('\n'))
   await expect(page.locator('#angleGroups button')).toHaveCount(4)
   await expect(page.locator('#motionStats')).toContainText('180 / 210')
+  await expect(page.locator('#parkResult')).toContainText('自动搜索')
   for (const angle of [0, 90, 180, 270]) {
     await page.locator('#angleGroups button[data-angle="' + angle + '"]').click()
     await expect(page.locator('#indexAngle')).toContainText('转台 ' + angle + '°')
@@ -43,6 +46,29 @@ test('交大椅子工位使用本地原生编排、四角度回放、网格检�
   expect(draft.station.plan.segments).toHaveLength(21)
   expect(draft.station.plan.collisionChecked).toBe(true)
   expect(draft.station.plan.transitions).toHaveLength(20)
+  const { park } = draft.station.plan
+  expect(park.source).toBe('search')
+  expect(park.selfMm).toBeGreaterThanOrEqual(25)
+  expect(park.workpieceMm).toBeGreaterThanOrEqual(30)
+  const poses: Pose[] = draft.motion.poses
+  const turns = poses.filter(p => p.cell?.boundary === 'rotate')
+  expect(turns.map(p => p.externalAxisDeg)).toEqual([0, 90, 180])
+  for (const p of turns) {
+    const i = poses.indexOf(p)
+    expect(poses[i-1].cell?.boundary).toBe('toPark')
+    expect(poses[i+1].cell?.boundary).toBe('fromPark')
+    expect(p.cell?.joints).toEqual(park.joints)
+    expect(p.sprayOn).toBe(false)
+    await page.locator('#time').evaluate((el: HTMLInputElement, time) => {
+      el.value = String(time)
+      el.dispatchEvent(new Event('input'))
+    }, (p.time + poses[i+1].time) / 2)
+    await expect(page.locator('#indexAngle')).toContainText('转台 ' + (p.externalAxisDeg + 45) + '° · 泊位换角')
+    await expect(page.locator('#point')).toContainText('关枪')
+    await expect(page.locator('#angles span')).toHaveText(park.joints.map((v: number, j: number) =>
+      'J' + (j+1) + '  ' + v.toFixed(1) + '°'))
+    if (i === poses.indexOf(turns[0])) await page.screenshot({ path: info.outputPath('park-turn.png') })
+  }
   expect(draft.settings.tcpOffset).toEqual(draft.station.config.tcp)
   await page.locator('nav button').first().click()
   await page.locator('[name=speed]').fill('180')
@@ -50,6 +76,12 @@ test('交大椅子工位使用本地原生编排、四角度回放、网格检�
   await expect(page.locator('#checks')).toBeEmpty()
   await page.locator('#plan').click()
   await expect(page.locator('#play')).toBeEnabled()
+  await page.locator('#parkSettings summary').click()
+  await page.locator('#parkX').fill('600')
+  await expect(page.locator('#play')).toBeDisabled()
+  await expect(page.locator('#parkResult')).toBeHidden()
+  await page.locator('#plan').click()
+  await expect(page.locator('#toast')).toContainText('填写完整')
   const picker = page.waitForEvent('filechooser')
   await page.locator('#open').click()
   await (await picker).setFiles(file)

@@ -46,8 +46,9 @@ function interpolate(a: Pose, b: Pose, time: number): Pose {
   const offset = p.clone().sub(new Vector3(...a.flange)).applyQuaternion(q.clone().invert())
   if (a.cell && b.cell) {
     const { boundary, waypoints = [] } = a.cell
-    if (boundary === 'park' || boundary === 'angle' || boundary === 'unchecked') {
-      // Display the table indexing alone. Never invent a cross-part TCP path.
+    // Without a park pose, hold both axes and cut at the next measured pose.
+    if (boundary === 'park' || boundary === 'angle' || boundary === 'unchecked') return { ...a, time }
+    if (boundary === 'rotate') {
       return { ...a, time, externalAxisDeg: a.externalAxisDeg + t * (b.externalAxisDeg - a.externalAxisDeg) }
     }
     const path = [a.cell.joints, ...waypoints, b.cell.joints]

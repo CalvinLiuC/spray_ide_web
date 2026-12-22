@@ -29,6 +29,8 @@ interface Segment {
   angle: number
   origin: Vec3
   samples: Sample[]
+  entry?: number[][]
+  exit?: number[][]
 }
 interface Transition {
   boundary: number
@@ -39,6 +41,13 @@ interface Transition {
 export interface NativePlan {
   segments: Segment[]
   transitions?: Transition[]
+  park?: {
+    source: 'configured' | 'default' | 'search'
+    flange: Vec3
+    joints: number[]
+    workpieceMm: number
+    selfMm: number
+  }
   retained: number
   sourceCount: number
   screening: string[]
@@ -81,14 +90,37 @@ export async function loadCell(signal: AbortSignal) {
   return { config, mesh, cloud, trajectory }
 }
 
-export async function requestPlan(config: CellConfig, trajectory: Trajectory, signal: AbortSignal): Promise<NativePlan> {
-  const response = await request('plan', signal, { trajectory, pointsSha256: config.pointsSha256 })
+export async function requestPlan(config: CellConfig, trajectory: Trajectory, signal: AbortSignal, parkFlange?: Vec3): Promise<NativePlan> {
+  if (parkFlange !== undefined && !numbers(parkFlange, 3)) throw new Error('请输入有效的泊位法兰坐标')
+  const response = await request('plan', signal, { trajectory, pointsSha256: config.pointsSha256, parkFlange })
   return response.json()
 }
 
 const close = (a: Vec3, b: Vec3) => numbers(a, 3) && a.every((v, i) => Math.abs(v - b[i]) < .001)
 const direction = new Vector3(0, 0, 1)
 const dist = (a: Vec3, b: Vec3) => Math.hypot(a[0]-b[0], a[1]-b[1], a[2]-b[2])
+
+// From the delivered robotsim/spray_planner/gr6100_kin.py GR6100Kin.LIMITS.
+const limits = [[-160,160],[-135,135],[-65,245],[-360,360],[-360,360],[-360,360]]
+const validJoints = (q: number[]) => numbers(q, 6) &&
+  q.every((x, i) => x >= limits[i][0] - 1e-6 && x <= limits[i][1] + 1e-6)
+const sameJoints = (q: number[], target: number[]) => validJoints(target) &&
+  q.every((x, i) => Math.abs(x - target[i]) < .001)
+const displayDegPerSecond = 45
+
+function checkRoute(route: number[][] | undefined, start: number[], end: number[]) {
+  if (route == null) return
+  if (!Array.isArray(route) || route.length < 2 || !route.every(validJoints) ||
+      !sameJoints(route[0], start) || !sameJoints(route.at(-1)!, end)) {
+    throw new Error('泊位过渡的关节限值或首尾位姿不匹配')
+  }
+}
+
+// The native path supplies joints only for transfers. Keep the adjacent spray
+// TCP as a reference, never derive or interpolate a Cartesian path from it.
+function offPose(reference: Pose, joints: number[]): Pose {
+  return { ...reference, kind: 'dwell', sprayOn: false, cell: { segment: reference.cell!.segment, joints } }
+}
 
 // Keep poses in the workpiece frame, including during deposition. The arm meshes
 // are in base coordinates and follow the native joint angles independently.
@@ -101,53 +133,111 @@ export function timeCell(config: CellConfig, original: Trajectory, plan: NativeP
     throw new Error('RobotSim 回执与当前工位、喷枪或源轨迹不匹配')
   }
   if (!Number.isFinite(speed) || speed <= 0) throw new Error('请输入有效喷涂速度')
+  const { park } = plan
+  if (park != null && (!['configured', 'default', 'search'].includes(park.source) ||
+      !numbers(park.flange, 3) || !validJoints(park.joints) ||
+      !Number.isFinite(park.workpieceMm) || park.workpieceMm < 30 ||
+      !Number.isFinite(park.selfMm) || park.selfMm < 25)) {
+    throw new Error('泊位法兰、关节或间隙无效')
+  }
   const poses: Pose[] = []
   const report: RobotReport = { samples: [], skipped: 0 }
   const cuts = new Map(plan.transitions?.map(t => [t.boundary, t]))
   const groups: { angle: number; count: number; start: number }[] = []
   const ids = new Set<string>()
   let time = 0, sprayLength = 0, unplanned = 0
+
+  function append(next: Pose, seconds: number) {
+    time += seconds
+    if (poses.length >= 200_000 || !Number.isFinite(time) || time <= (poses.at(-1)?.time ?? -1)) {
+      throw new Error('运动记录过长或时间无效')
+    }
+    next.time = time
+    poses.push(next)
+  }
+
+  function transfer(next: Pose, boundary: NonNullable<Pose['cell']>['boundary'], seconds: number, waypoints?: number[][]) {
+    const prev = poses.at(-1)!
+    prev.kind = 'transfer'
+    prev.sprayOn = false
+    prev.cell!.boundary = boundary
+    if (waypoints) prev.cell!.waypoints = waypoints
+    append(next, seconds)
+  }
+
+  function travel(route: number[][] | undefined, end: Pose, phase: 'toPark' | 'fromPark') {
+    if (!route) return transfer(end, 'unchecked', .5)
+    const reference = phase === 'toPark' ? poses.at(-1)! : end
+    for (let i = 1; i < route.length; i++) {
+      const step = Math.max(...route[i].map((v, axis) => Math.abs(v - route[i - 1][axis])))
+      const target = i === route.length - 1 ? end : offPose(reference, route[i])
+      transfer(target, phase, Math.max(.001, step / displayDegPerSecond))
+    }
+  }
+
+  function enter(i: number, first: Pose) {
+    const current = plan.segments[i]
+    const prev = poses.at(-1)
+    if (!prev) {
+      if (!park) return append(first, 0)
+      append(offPose(first, park.joints), 0)
+      if (!current.entry) unplanned++
+      return travel(current.entry, first, 'fromPark')
+    }
+    const transit = cuts.get(i)
+    const turn = Math.abs(current.angle - prev.externalAxisDeg)
+    if (park && (turn || transit?.mode === 'park' || transit?.mode === 'angle')) {
+      const exit = plan.segments[i - 1].exit
+      if (!exit || !current.entry) unplanned++
+      travel(exit, offPose(turn ? prev : first, park.joints), 'toPark')
+      if (turn) transfer(offPose(first, park.joints), 'rotate', turn / displayDegPerSecond)
+      return travel(current.entry, first, 'fromPark')
+    }
+    if (!turn && (transit?.mode === 'direct' || transit?.mode === 'retreat') &&
+        transit.waypoints?.length === (transit.mode === 'retreat' ? 1 : 0) && transit.waypoints.every(validJoints)) {
+      return transfer(first, transit.mode, 1.2, transit.waypoints)
+    }
+    unplanned++
+    transfer(first, turn ? 'angle' : transit?.mode === 'park' ? 'park' : 'unchecked', .5)
+  }
+
   for (const [i, segment] of plan.segments.entries()) {
     const { id, source, angle, samples, origin } = segment
     const path = original.strokes[source]
     if (!path || !Number.isInteger(source) || !close(origin, config.origin) || ![0,90,180,270].includes(angle) ||
         !samples?.length || typeof id !== 'string' || ids.has(id)) throw new Error('编排段、变位机角度或装夹关系无效')
     ids.add(id)
-    const prev = poses.at(-1)
-    if (prev) {
-      const transit = cuts.get(i)
-      const index = prev.externalAxisDeg !== angle
-      const candidate = transit?.mode === 'direct' || transit?.mode === 'retreat'
-      const ok = !index && candidate && transit.waypoints?.length === (transit.mode === 'retreat' ? 1 : 0) &&
-        transit.waypoints.every(q => numbers(q, 6))
-      prev.kind = 'transfer'
-      prev.cell!.boundary = index ? 'angle' : ok ? transit.mode : transit?.mode === 'park' ? 'park' : 'unchecked'
-      if (ok) prev.cell!.waypoints = transit.waypoints
-      else unplanned++
-      // Explicit display intervals only. Neither the positioner cycle time nor
-      // controller interpolation is in the supplied segmented plan.
-      time += index ? 2 : ok ? 1.2 : .5
+    if (park) {
+      checkRoute(segment.entry, park.joints, samples[0].joints)
+      checkRoute(segment.exit, samples.at(-1)!.joints, park.joints)
     }
-    if (groups.at(-1)?.angle !== angle) groups.push({ angle, count: 0, start: time })
-    groups.at(-1)!.count++
     for (const [k, sample] of samples.entries()) {
       const { position, quaternion, joints, point, issues } = sample
       if (!numbers(position, 3) || !numbers(quaternion, 4) || Math.abs(Math.hypot(...quaternion) - 1) > 1e-4 ||
           !numbers(joints, 6) || !Number.isInteger(point) || !path.positions_mm[point] ||
           !Array.isArray(issues) || !issues.every(s => typeof s === 'string')) throw new Error('RobotSim 返回无效的运动样本')
-      if (k) {
-        const mm = dist(position, samples[k - 1].position)
-        time += Math.max(.001, mm / speed)
-        sprayLength += mm
-      }
       const q = new Quaternion(...quaternion)
       const aim = direction.clone().applyQuaternion(q).toArray()
       const flange = new Vector3(...position).sub(new Vector3(...config.tcp).applyQuaternion(q)).toArray()
       const sprayOn = k < samples.length - 1
-      poses.push({ position, aim, quaternion, time, sprayOn, kind: sprayOn ? 'spray' : 'dwell',
-        stroke: source, point, flange, externalAxisDeg: angle, cell: { segment: id, joints } })
+      const pose: Pose = { position, aim, quaternion, time, sprayOn, kind: sprayOn ? 'spray' : 'dwell',
+        stroke: source, point, flange, externalAxisDeg: angle, cell: { segment: id, joints } }
+      if (k) {
+        const mm = dist(position, samples[k - 1].position)
+        append(pose, Math.max(.001, mm / speed))
+        sprayLength += mm
+      } else {
+        enter(i, pose)
+        if (groups.at(-1)?.angle !== angle) groups.push({ angle, count: 0, start: time })
+        groups.at(-1)!.count++
+      }
       report.samples.push({ time, joints, issues, links: [] })
     }
+  }
+  if (park) {
+    const exit = plan.segments.at(-1)!.exit
+    if (!exit) unplanned++
+    travel(exit, offPose(poses.at(-1)!, park.joints), 'toPark')
   }
   if (poses.length < 2 || !Number.isFinite(time) || !sprayLength) throw new Error('缺少可供回放的喷涂运动')
   const motion: Motion = { poses, duration: time, sprayLength, travelLength: 0 }
