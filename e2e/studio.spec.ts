@@ -22,7 +22,7 @@ async function download(page: Page, selector: string) {
 }
 test.beforeEach(async ({ page }) => {
   await page.route('**/api/**', route => route.abort())
-  await page.goto('/')
+  await page.goto('/?station=demo')
   await expect(page.locator('.tracks button')).toHaveCount(8)
 })
 
