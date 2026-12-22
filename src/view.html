@@ -6,7 +6,8 @@
     <span class="product">Spray Studio</span>
     <div class="grow"></div>
     <button id="health" class="flat"><b class="dot"></b><span>检查服务</span></button>
-    <button id="demo" class="flat" data-lock><i data-i="Box"></i>示例</button>
+    <button id="station" class="flat" data-lock><i data-i="Layers3"></i>交大工位</button>
+    <button id="demo" class="flat" data-lock><i data-i="Box"></i>面板示例</button>
     <button id="open" class="outline" data-lock><i data-i="FolderOpen"></i>打开草稿</button>
     <button id="save" class="primary" data-lock><i data-i="Save"></i>保存草稿</button>
     <button class="icon mobile" id="rightToggle" title="工艺设置"><i data-i="PanelRight"></i></button>
@@ -59,6 +60,7 @@
           <label><input type="checkbox" name="arm" checked>机械臂采样</label>
         </div>
         <div id="stage"></div>
+        <div id="indexAngle" hidden></div>
         <div class="legend"><span><b></b>喷涂段</span><span><b></b>喷向</span><span><b></b>关枪过渡</span></div>
         <div id="scale" hidden>0<span></span>相对峰值</div>
         <div id="toast" class="raised" role="status" hidden><span></span><button id="stop" class="link" hidden>取消</button></div>
@@ -77,19 +79,26 @@
       <div class="heading"><i data-i="SlidersHorizontal"></i><h2>工艺设置</h2><span class="tag">C</span></div>
       <nav><button class="active" data-tab="0">运动编排</button><button data-tab="1">沉积仿真</button><button data-tab="2">检查复核</button></nav>
       <section class="pane">
+        <section id="stationInfo" hidden>
+          <h3>GR6100-1700-1 · Tool3</h3>
+          <div class="stats" id="layout"></div>
+          <p class="note" id="toolInfo"></p>
+        </section>
         <h3>运动参数</h3>
         <div id="motionFields" class="fields"></div>
-        <h3 class="separate">开关枪时序</h3>
+        <h3 class="separate" data-virtual>开关枪时序</h3>
         <div id="timingFields" class="fields"></div>
-        <details>
+        <details data-virtual>
           <summary>喷枪 TCP 与固定外轴</summary>
           <div id="toolFields" class="fields"></div>
           <p class="note">同轴模型，偏移量为法兰系下的 TCP 坐标。外轴角只记录固定装夹状态。</p>
         </details>
-        <button class="primary full" id="plan" data-lock><i data-i="Route"></i>编排运动</button>
+        <button class="primary full" id="plan" data-lock><i data-i="Route"></i><span>编排运动</span></button>
+        <div id="angleGroups" hidden></div>
         <div class="stats" id="motionStats"></div>
         <button class="outline full" id="toDeposit"><i data-i="ChartNoAxesCombined"></i>进入沉积仿真</button>
-        <p class="note">过渡采用关枪直线预览，未经现场避碰验证。</p>
+        <p class="note" data-virtual>过渡采用关枪直线预览，未经现场避碰验证。</p>
+        <p class="note" id="gapInfo" hidden>转台分度时仅演示工件旋转。无已规划过渡时隐藏机械臂，转场时长仅用于回放。</p>
       </section>
       <section class="pane" hidden>
         <h3>工件表面</h3>
@@ -107,13 +116,14 @@
         <button id="toCheck" class="link">继续检查运动 →</button>
       </section>
       <section class="pane" hidden>
-        <h3>虚拟工位</h3>
-        <div class="row">
+        <h3 id="cellName">虚拟工位</h3>
+        <div class="row" data-virtual>
           <button class="outline grow" id="robot" data-lock><i data-i="FileUp"></i>导入六轴配置</button>
           <button class="outline icon" id="resetRobot" title="恢复示教配置" data-lock><i data-i="RotateCcw"></i></button>
         </div>
         <p id="robotName" class="note"></p>
-        <button id="check" class="primary full" data-lock><i data-i="Scan"></i>检查运动</button>
+        <button id="check" class="primary full" data-lock data-virtual><i data-i="Scan"></i>检查运动</button>
+        <p class="note" id="nativeReport" hidden></p>
         <div class="stats" id="checks"></div>
         <div class="readout" id="angles" hidden></div>
         <div id="issues"></div>

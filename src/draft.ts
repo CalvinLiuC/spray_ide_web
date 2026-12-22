@@ -4,6 +4,7 @@ import type { RobotSpec } from './robot.ts'
 import type { Cloud, DepositionSettings, Motion, MotionSettings, Trajectory, Vec3 } from './types.ts'
 
 export interface SprayDraft {
+  station?: { mode: 'chair-1700'; config: import('./cell.ts').CellConfig; plan?: import('./cell.ts').NativePlan }
   schema: 'spray-draft/1'
   cloudSha: string
   frameId: string
@@ -12,7 +13,7 @@ export interface SprayDraft {
   trajectory: Trajectory
   settings: MotionSettings
   deposition: DepositionSettings
-  robot: RobotSpec
+  robot?: RobotSpec
   motion?: Motion
   meshSha?: string
   review?: { note: string; revision: string; robotReady: false }
@@ -82,7 +83,8 @@ export function readDraft(raw: unknown, cloud: Cloud, frameId: string): SprayDra
   return {
     schema: 'spray-draft/1', cloudSha: cloud.sha, frameId, workpieceId: raw.workpieceId,
     source: '本地草稿', trajectory: structuredClone(trajectory),
-    settings: settings(raw.settings), deposition: deposition(raw.deposition), robot: parseRobot(raw.robot),
+    settings: settings(raw.settings), deposition: deposition(raw.deposition),
+    robot: record(raw.station) && raw.station.mode === 'chair-1700' ? undefined : parseRobot(raw.robot),
   }
 }
 

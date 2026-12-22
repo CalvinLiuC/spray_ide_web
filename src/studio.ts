@@ -1,6 +1,8 @@
 import html from './view.html?raw'
 import css from './styles.css?inline'
 import { panelDemo } from './demo.ts'
+import { loadCell, requestPlan, timeCell } from './cell.ts'
+import type { CellConfig, NativePlan } from './cell.ts'
 import { createInference, parseCloud, parseTrajectory } from './inference.ts'
 import { planMotion, exportEps } from './motion.ts'
 import { demoRobot, parseRobot } from './robot.ts'
@@ -16,6 +18,7 @@ interface StudioOptions {
   inference?: InferencePort
   onDraft?: (draft: SprayDraft) => void
   demo?: boolean
+  preferCell?: boolean
 }
 
 const MB = 1024 * 1024
@@ -58,6 +61,9 @@ export function mountSpray(root: HTMLElement, options: StudioOptions = {}) {
   let mesh: MeshData | undefined, trajectory: Trajectory | undefined, motion: Motion | undefined
   let receipt: SprayDraft['receipt'], review: SprayDraft['review']
   let robot = demoRobot, report: RobotReport | undefined
+  let station: CellConfig | undefined, native: NativePlan | undefined
+  let arrangement: ReturnType<typeof timeCell> | undefined
+  let cached: { path: Trajectory; plan: NativePlan } | undefined
   let deposit: Deposit | undefined, estimate = false, heat = false, focus = -1
   let busy: AbortController | undefined, disposed = false, toastTimer = 0
   const toast = $('#toast')
@@ -84,11 +90,21 @@ export function mountSpray(root: HTMLElement, options: StudioOptions = {}) {
   }
   function enable() {
     shadow.querySelectorAll<HTMLInputElement>('[data-lock]').forEach(node => { node.disabled = !!busy })
+    frame.disabled = !!busy || !!station
     for (const name of ['open', 'loadPath', 'infer', 'mesh']) button(name).disabled = !!busy || !cloud
     for (const name of ['plan', 'estimate', 'save']) button(name).disabled = !!busy || !trajectory
     for (const name of ['simulate', 'check']) button(name).disabled = !!busy || !motion
     button('unmesh').disabled = !!busy || !mesh
-    button('eps').disabled = !!busy || !motion || !mesh
+    button('eps').disabled = !!busy || !motion || !mesh || !!station
+    button('eps').hidden = !!station
+    button('station').classList.toggle('selected', !!station)
+    $('.studio').classList.toggle('native', !!station)
+    shadow.querySelectorAll<HTMLElement>('[data-virtual]').forEach(node => { node.hidden = !!station })
+    $('#stationInfo').hidden = $('#gapInfo').hidden = !station
+    $('#indexAngle').hidden = !station || heat
+    if (station && !motion) $('#indexAngle').textContent = '转台 0° · 初始摆放'
+    $('#plan span').textContent = station ? 'RobotSim 编排' : '编排运动'
+    button('plan').setAttribute('aria-label', $('#plan span').textContent!)
     button('confirm').disabled = !!busy || !motion || !report || !deposit || estimate
     button('heat').disabled = !deposit
     button('heat').classList.toggle('selected', heat)
@@ -193,7 +209,11 @@ export function mountSpray(root: HTMLElement, options: StudioOptions = {}) {
     $('.tracks').querySelectorAll('button').forEach((el, j) => el.classList.toggle('selected', j === i))
     const v = (p: Vec3) => p.map(n => n.toFixed(1)).join(', ')
     $('#trackInfo').textContent = strand ? '起点  ' + v(strand.positions_mm[0]) + '\n终点  ' + v(strand.positions_mm.at(-1)!) : ''
-    if (motion) player.seek(motion.poses.find(p => p.stroke === i)?.time ?? 0)
+    if (motion) {
+      const match = motion.poses.find(p => p.stroke === i)
+      player.seek(match?.time ?? 0)
+      if (station && !match && i >= 0) note('该源轨迹没有编入当前工位方案', true)
+    }
     closeDocks()
     draw()
   }
@@ -204,12 +224,14 @@ export function mountSpray(root: HTMLElement, options: StudioOptions = {}) {
     review = undefined
   }
   function invalidateMotion() {
+    native = arrangement = undefined
     motion = report = undefined
     player.set()
     invalidateDeposit()
   }
   function setPath(value?: Trajectory, label = '', info?: SprayDraft['receipt']) {
     if (value && (value.point_count > 100000 || value.stroke_count > 5000)) throw new Error('预览上限为 10 万个轨迹点、5000 条轨迹')
+    cached = undefined
     invalidateMotion()
     focus = -1
     trajectory = value
@@ -232,6 +254,20 @@ export function mountSpray(root: HTMLElement, options: StudioOptions = {}) {
     $('#foot').textContent = trajectory ? trajectory.stroke_count + ' 条轨迹  ·  ' + trajectory.point_count + ' 个喷嘴点' : '等待轨迹'
     $('#surfaceInfo').textContent = mesh ? meshName + ' · 按面积采样，毫米工件系' : '使用点样本，未检查法线和遮挡'
     $('#robotName').textContent = robot.name + ' · 工件系内的虚拟布局'
+    $('#cellName').textContent = station ? '交大工位 · 离线检查' : '虚拟工位'
+    $('#angleGroups').hidden = !arrangement
+    $('#angleGroups').replaceChildren()
+    $('#nativeReport').hidden = !native
+    if (station) {
+      $('#robotName').textContent = 'GR6100-1700-1 · Tool3 · 四工位分度'
+      stats($('#layout'), [
+        ['转台中心距', fmt(station.distance) + ' mm'],
+        ['台面高度', station.height + ' mm'],
+        ['机器人增高座', fmt(station.riser) + ' mm'],
+        ['工件初始安装角', station.mountYaw + '°'],
+      ])
+      $('#toolInfo').textContent = 'Tool3 TCP · ' + station.tcp.join(' / ') + ' mm'
+    }
     stats($('#motionStats'), motion ? [
       ['运动位姿', fmt(motion.poses.length) + ' 个'],
       ['喷涂距离', fmt(motion.sprayLength) + ' mm'],
@@ -245,9 +281,33 @@ export function mountSpray(root: HTMLElement, options: StudioOptions = {}) {
       ['变异系数', deposit.mean ? pct(deposit.cv) : '无沉积'],
     ] : [])
     const problems = report?.samples.filter(s => s.issues.length) ?? []
+    if (arrangement && native && motion) {
+      stats($('#motionStats'), [
+        ['执行段', String(native.segments.length)],
+        ['直接保留源点', native.retained + ' / ' + native.sourceCount],
+        ['喷涂段位姿', fmt(motion.poses.length)],
+        ['未规划转场', String(arrangement.unplanned)],
+        ['风险采样', String(problems.length)],
+      ])
+      $('#nativeReport').textContent = native.screening.join('\n')
+      for (const group of arrangement.groups) {
+        const el = document.createElement('button')
+        el.textContent = group.angle + '° · ' + group.count + ' 段'
+        el.dataset.angle = String(group.angle)
+        el.onclick = () => { select(-1); player.seek(group.start) }
+        $('#angleGroups').append(el)
+      }
+    }
     stats($('#checks'), report ? [
       ['已查位姿', String(report.samples.length)], ['有风险采样', String(problems.length)], ['跳过采样', String(report.skipped)],
     ] : [])
+    if (native && report && arrangement) stats($('#checks'), [
+      ['段内位姿', fmt(report.samples.length)],
+      ['FCL 网格检查', native.collisionChecked ? '已采样' : '未完成'],
+      ['风险采样', String(problems.length)],
+      ['最大 TCP 残差', native.maxError.toFixed(3) + ' mm'],
+      ['未规划转场', String(arrangement.unplanned)],
+    ])
     $('#issues').replaceChildren()
     for (const issue of problems) {
       const el = document.createElement('button')
@@ -263,15 +323,22 @@ export function mountSpray(root: HTMLElement, options: StudioOptions = {}) {
     }
     $('#review').textContent = [
       motion ? '运动记录已生成' : '待编排运动',
-      report ? '离散逆解与包围盒粗筛' + (problems.length || report.skipped ? '存在待查项' : '未发现异常') : '待检查运动',
+      native ? '仅检查段内，换位和整机扫掠待核验' :
+        report ? '离散逆解与包围盒粗筛' + (problems.length || report.skipped ? '存在待查项' : '未发现异常') : '待检查运动',
       deposit && !estimate ? '已按当前时序计算相对沉积' : '待按当前时序复算沉积',
       '实机碰撞与膜厚验收未完成',
       review ? review.revision.slice(0, 10) + ' · ' + review.note : '',
     ].filter(Boolean).join('\n')
+    if (native) $('#review').textContent += '\n仅供诊断，禁止下发'
     draw(reset)
   }
   function replaceCloud(value: Cloud, name: string, frameId: string) {
     if (!frameId.trim() || frameId.length > 256) throw new Error('请指定有效工件系')
+    if (station) {
+      scene.removeStation()
+      station = undefined
+      controls.set()
+    }
     cloud = value
     $('#job').hidden = true
     frame.value = frameId.trim()
@@ -327,6 +394,29 @@ export function mountSpray(root: HTMLElement, options: StudioOptions = {}) {
   action('demo', async () => {
     if (!cloud || await ask('载入示例', '将替换当前工件、轨迹和参数。需要保留时请先保存草稿。') !== null) await demo()
   })
+  async function enterStation(initial = false) {
+    await run('读取椅子样例、GR6100 与 Tool3 模型…', async signal => {
+      const next = await loadCell(signal)
+      const reuse = cloud?.sha === next.cloud.sha && trajectory
+      if (!initial && await ask('加载交大工位', reuse
+        ? '已匹配 Chair_00072 点云。请确认当前轨迹与原始椅子网格同系。将保留轨迹，替换工位并重置编排结果。'
+        : '将加载 Chair_00072、配套历史轨迹与交大工位。当前工件、参数和结果将被替换。') === null) return
+      const activate = await scene.prepareStation(next.config, signal)
+      signal.throwIfAborted()
+      const previousSource = source, previousReceipt = receipt
+      replaceCloud(next.cloud, 'Chair_00072.npy', 'chair_local')
+      station = next.config
+      activate()
+      workpieceId = 'Chair_00072'
+      controls.set()
+      mesh = next.mesh
+      meshName = 'Chair_00072 · OBJ'
+      meshSha = station.workpieceSha256
+      setPath(reuse || next.trajectory, reuse ? previousSource : '历史样件 · 交大椅子轨迹', reuse ? previousReceipt : undefined)
+      refresh(true)
+    })
+  }
+  action('station', () => enterStation())
   action('health', async () => {
     button('health').disabled = true
     try {
@@ -379,7 +469,39 @@ export function mountSpray(root: HTMLElement, options: StudioOptions = {}) {
     closeDocks()
     refresh(true)
   }, false), 16)
-  action('plan', () => {
+  action('plan', async () => {
+    if (station) {
+      const config = station, path = trajectory!, speed = controls.motion().speed
+      const message = 'RobotSim 正在编排并检查碰撞…'
+      return run(message, async signal => {
+        closeDocks()
+        const started = performance.now()
+        const timer = window.setInterval(() => {
+          if (!disposed && !signal.aborted) note(message + ' ' + Math.floor((performance.now() - started) / 1000) + ' s', false, true)
+        }, 1000)
+        let answer: NativePlan
+        try {
+          answer = cached?.path === path ? cached.plan : await requestPlan(config, path, signal)
+        } finally {
+          window.clearInterval(timer)
+        }
+        signal.throwIfAborted()
+        const timed = timeCell(config, path, answer, speed)
+        invalidateMotion()
+        cached = { path, plan: answer }
+        arrangement = timed
+        native = answer
+        motion = timed.motion
+        report = timed.report
+        focus = -1
+        $('.tracks .selected')?.classList.remove('selected')
+        $('#trackInfo').textContent = ''
+        player.set(motion)
+        refresh(true)
+        player.seek(0)
+        note('已编排 ' + answer.segments.length + ' 段，风险和未检查区间请见检查复核')
+      })
+    }
     const result = planMotion(trajectory!, controls.motion())
     invalidateMotion()
     motion = result
@@ -440,6 +562,7 @@ export function mountSpray(root: HTMLElement, options: StudioOptions = {}) {
     refresh(true)
   })
   action('check', () => run('检查关节、限位和连杆包围盒…', async signal => {
+    if (station) throw new Error('交大工位检查与原生编排一同执行')
     report = await compute({ type: 'check', motion: motion!, robot, min: cloud!.min, max: cloud!.max }, signal)
     review = undefined
     heat = false
@@ -457,8 +580,11 @@ export function mountSpray(root: HTMLElement, options: StudioOptions = {}) {
     }
     return {
       schema: 'spray-draft/1', cloudSha: cloud!.sha, frameId: frame.value.trim(), workpieceId,
-      source, trajectory: trajectory!, settings: controls.motion(), deposition: controls.deposition(),
-      robot, motion, meshSha: meshSha || undefined, receipt, diagnostics, review,
+      source, trajectory: trajectory!,
+      settings: station ? { ...controls.motion(), tcpOffset: station.tcp, clearance: 0 } : controls.motion(),
+      deposition: controls.deposition(),
+      station: station ? { mode: 'chair-1700', config: station, plan: native } : undefined,
+      robot: station ? undefined : robot, motion, meshSha: meshSha || undefined, receipt, diagnostics, review,
     }
   }
   action('confirm', async () => {
@@ -489,6 +615,8 @@ export function mountSpray(root: HTMLElement, options: StudioOptions = {}) {
     const raw = JSON.parse(await f.text())
     const restored = readDraft(raw, cloud!, frame.value.trim())
     signal.throwIfAborted()
+    if (station && (raw.station?.mode !== 'chair-1700' || raw.meshSha !== station.workpieceSha256) ||
+        !station && !restored.robot) throw new Error('草稿工位或网格不匹配，请先切换到对应工位')
     setPath(restored.trajectory, restored.source)
     if (!raw.meshSha || raw.meshSha !== meshSha) {
       mesh = undefined
@@ -496,7 +624,7 @@ export function mountSpray(root: HTMLElement, options: StudioOptions = {}) {
     }
     controls.set(restored.settings, restored.deposition)
     workpieceId = restored.workpieceId
-    robot = restored.robot
+    robot = restored.robot ?? demoRobot
     refresh(true)
     tab(0)
     note(raw.meshSha && !mesh ? '原网格未匹配，请重新加载 OBJ 并编排' : '已恢复草稿，请重新编排和检查')
@@ -506,7 +634,13 @@ export function mountSpray(root: HTMLElement, options: StudioOptions = {}) {
   })
   setPath()
   refresh()
-  if (options.demo) void demo().catch(fail)
+  if (options.preferCell) {
+    void enterStation(true).catch(async error => {
+      if (disposed) return
+      if (options.demo) await demo().catch(fail)
+      if (!options.demo || error?.name !== 'AbortError') fail(error)
+    })
+  } else if (options.demo) void demo().catch(fail)
   return {
     loadCloud,
     dispose() {

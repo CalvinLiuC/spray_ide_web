@@ -5,6 +5,8 @@ import { LineSegmentsGeometry } from 'three/examples/jsm/lines/LineSegmentsGeome
 import { LineMaterial } from 'three/examples/jsm/lines/LineMaterial.js'
 import type { Cloud, Deposit, MeshData, Motion, Pose, Trajectory, Vec3 } from './types.ts'
 import type { RobotReport } from './robot.ts'
+import { createCellScene } from './cellScene.ts'
+import type { CellConfig } from './cell.ts'
 
 export interface ViewData {
   cloud: Cloud
@@ -102,6 +104,36 @@ export function createScene(element: HTMLElement, showSample: (sample?: RobotRep
   const body = new T.Group(), paths = new T.Group(), arm = new T.Group()
   const gun = nozzle()
   scene.add(new T.HemisphereLight(0xf7faff, 0x9aaaba, 1.45), light, rim, body, paths, gun.group, arm)
+  let station: {
+    config: CellConfig
+    assets: T.Scene
+    work: T.Group
+    model: Awaited<ReturnType<typeof createCellScene>>
+  } | undefined
+  function removeStation() {
+    if (!station) return
+    station.model.dispose()
+    station.work.removeFromParent()
+    station.assets.removeFromParent()
+    scene.add(body, paths)
+    gun.group.add(gun.cone)
+    gun.cone.position.set(0, 0, 62.5)
+    gun.cone.quaternion.setFromAxisAngle(new T.Vector3(1, 0, 0), -Math.PI / 2)
+    station = undefined
+    data = undefined
+  }
+  async function prepareStation(config: CellConfig, signal: AbortSignal) {
+    const assets = new T.Scene(), work = new T.Group()
+    const model = await createCellScene(assets, work, config, signal)
+    return () => {
+      signal.throwIfAborted()
+      removeStation()
+      station = { config, assets, work, model }
+      data = undefined
+      work.add(body, paths, gun.cone)
+      scene.add(assets, work)
+    }
+  }
   let data: ViewData | undefined, pose: Pose | undefined
   let size = 1000, width = 1, height = 1
   let bounds = new T.Box3()
@@ -130,10 +162,16 @@ export function createScene(element: HTMLElement, showSample: (sample?: RobotRep
     const center = bounds.getCenter(new T.Vector3())
     const span = bounds.getSize(new T.Vector3())
     size = Math.max(span.x, span.y, span.z, 1) * (top ? 1.38 : 1.55)
+    const full = data?.deposit ? undefined : station
+    if (full) {
+      center.set(full.config.distance / 2, 0, 160)
+      size = 3780
+    }
     camera.zoom = 1
     camera.near = .01
     camera.far = size * 90
-    camera.position.copy(center).addScaledVector(top ? new T.Vector3(0, -.00001, 1) : new T.Vector3(.78, -1.45, 1.14), size * 3)
+    const perspective = full ? new T.Vector3(.35, -1, .42) : new T.Vector3(.78, -1.45, 1.14)
+    camera.position.copy(center).addScaledVector(top ? new T.Vector3(0, -.00001, 1) : perspective, size * 3)
     controls.target.copy(center)
     controls.update()
     resize()
@@ -143,6 +181,34 @@ export function createScene(element: HTMLElement, showSample: (sample?: RobotRep
   controls.addEventListener('change', render)
   function move(current?: Pose) {
     pose = current
+    if (station) {
+      const { config, assets, model, work } = station
+      const state = pose?.cell
+      const gap = ['park', 'angle', 'unchecked'].includes(state?.boundary ?? '') &&
+        !data?.robot?.samples.some(sample => sample.time === pose?.time)
+      gun.group.visible = false
+      assets.visible = !data?.deposit
+      model.grid(!!data?.layers.grid)
+      if (assets.visible) {
+        model.pose(state?.joints ?? [0,0,0,0,0,0], pose?.externalAxisDeg ?? 0, config.origin, !!data?.layers.arm && !gap)
+      } else {
+        work.position.set(0,0,0)
+        work.quaternion.identity()
+      }
+      gun.cone.visible = !!pose?.sprayOn && assets.visible
+      if (pose && gun.cone.visible) {
+        gun.cone.position.fromArray(pose.position).addScaledVector(new T.Vector3(...pose.aim), 62.5)
+        gun.cone.quaternion.fromArray(pose.quaternion).multiply(new T.Quaternion().setFromAxisAngle(new T.Vector3(1,0,0), -Math.PI/2))
+      }
+      const records = data?.robot?.samples
+      const currentSample = records && pose && !gap && assets.visible ? nearest(records, pose.time) : undefined
+      if (currentSample !== lastSample) {
+        lastSample = currentSample
+        showSample(currentSample)
+      }
+      render()
+      return
+    }
     gun.group.visible = !!pose && !data?.deposit
     if (pose) {
       gun.group.position.fromArray(pose.position)
@@ -151,14 +217,7 @@ export function createScene(element: HTMLElement, showSample: (sample?: RobotRep
     }
     const samples = data?.layers.arm && data.robot?.samples
     if (samples && samples.length && pose) {
-      let i = 0, j = samples.length - 1
-      while (i < j) {
-        const mid = (i + j + 1) >>> 1
-        if (samples[mid].time <= pose.time) i = mid
-        else j = mid - 1
-      }
-      if (i + 1 < samples.length && samples[i + 1].time - pose.time < pose.time - samples[i].time) i++
-      const sample = samples[i]
+      const sample = nearest(samples, pose.time)
       if (sample !== lastSample) {
         clear(arm)
         lastSample = sample
@@ -185,7 +244,7 @@ export function createScene(element: HTMLElement, showSample: (sample?: RobotRep
     const span = box.getSize(new T.Vector3()).length()
     if (redraw) {
       clear(body)
-      if (layers.grid) {
+      if (layers.grid && !station) {
         const step = 10 ** Math.floor(Math.log10(span / 4))
         const grid = new T.GridHelper(step * 40, 40, 0xbacadb, 0xd6e0eb)
         grid.rotation.x = Math.PI / 2
@@ -209,10 +268,18 @@ export function createScene(element: HTMLElement, showSample: (sample?: RobotRep
     clear(paths)
     clear(arm)
     lastSample = undefined
+    showSample()
     const include = (p: Vec3) => box.expandByPoint(new T.Vector3(...p))
     if (next.robot && layers.arm) for (const s of next.robot.samples) s.links.forEach(include)
     const travel: number[] = [], route: number[] = [], directions: number[] = []
-    if (trajectory) {
+    if (station && motion) {
+      motion.poses.forEach((p, k) => {
+        if (!p.sprayOn || (focus !== -1 && p.stroke !== focus)) return
+        if (layers.paths) route.push(...p.position, ...motion.poses[k + 1].position)
+        if (layers.arrows && k % 10 === 0) directions.push(...p.position,
+          ...new T.Vector3(...p.position).addScaledVector(new T.Vector3(...p.aim), 42).toArray())
+      })
+    } else if (trajectory) {
       trajectory.strokes.forEach(({ positions_mm: points, aim }, i) => {
         points.forEach((p, k) => {
           include(p)
@@ -226,7 +293,7 @@ export function createScene(element: HTMLElement, showSample: (sample?: RobotRep
     }
     if (motion) motion.poses.forEach((p, i) => {
       include(p.position)
-      if (layers.travel && !p.sprayOn && i + 1 < motion.poses.length && (focus < 0 || p.stroke === focus)) {
+      if (!station && layers.travel && !p.sprayOn && i + 1 < motion.poses.length && (focus < 0 || p.stroke === focus)) {
         travel.push(...p.position, ...motion.poses[i + 1].position)
       }
     })
@@ -239,14 +306,26 @@ export function createScene(element: HTMLElement, showSample: (sample?: RobotRep
     move(pose)
   }
   return {
-    update, fit, move,
+    update, fit, move, prepareStation, removeStation,
     dispose() {
       observer.disconnect()
       controls.dispose()
       cancelAnimationFrame(frame)
+      removeStation()
       clear(scene)
       renderer.dispose()
       renderer.domElement.remove()
     },
   }
+}
+
+function nearest(samples: RobotReport['samples'], time: number) {
+  let i = 0, j = samples.length - 1
+  while (i < j) {
+    const mid = (i + j + 1) >>> 1
+    if (samples[mid].time <= time) i = mid
+    else j = mid - 1
+  }
+  if (i + 1 < samples.length && samples[i + 1].time - time < time - samples[i].time) i++
+  return samples[i]
 }

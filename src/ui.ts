@@ -96,6 +96,7 @@ export function fields($: Query, invalidate: (depositOnly: boolean) => void) {
 }
 
 const steps = { transfer: '关枪转移', approach: '进枪', retract: '退枪', spray: '喷涂', dwell: '停留' }
+const cuts = { direct: '关节直连', retreat: '退枪过渡', angle: '转台换位演示', park: '缺少泊位路径', unchecked: '转场未规划' }
 export function createPlayer($: Query, move: (p?: Pose) => void) {
   const slider = $<HTMLInputElement>('#time'), play = $<HTMLButtonElement>('#play')
   const rate = $<HTMLSelectElement>('#rate')
@@ -104,8 +105,15 @@ export function createPlayer($: Query, move: (p?: Pose) => void) {
     elapsed = Math.min(t, motion?.duration ?? 0)
     slider.value = String(elapsed)
     const p = motion && sampleMotion(motion, elapsed)
+    const caption = p?.cell?.boundary ? cuts[p.cell.boundary] : p && steps[p.kind]
     $('#point').textContent = p ? '轨迹 ' + String(p.stroke + 1).padStart(2,'0') + ' · ' +
-      (elapsed === motion?.duration ? '已结束' : steps[p.kind]) + (p.sprayOn ? ' · 开枪' : ' · 关枪') : ''
+      (elapsed === motion?.duration ? '已结束' : caption) + (p.sprayOn ? ' · 开枪' : ' · 关枪') : ''
+    if (p?.cell) {
+      $('#indexAngle').textContent = '转台 ' + Number(p.externalAxisDeg.toFixed(1)) + '° · ' +
+        (p.cell.boundary ? caption : '执行段 ' + p.cell.segment)
+      $('#angleGroups').querySelectorAll<HTMLButtonElement>('button').forEach(el =>
+        el.classList.toggle('active', Number(el.dataset.angle) === p.externalAxisDeg))
+    }
     $('#clock').textContent = elapsed.toFixed(2) + ' / ' + (motion?.duration ?? 0).toFixed(2) + ' s'
     move(p)
   }
