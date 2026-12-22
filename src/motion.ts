@@ -44,6 +44,18 @@ function interpolate(a: Pose, b: Pose, time: number): Pose {
   const p = new Vector3(...a.position)
   const q = new Quaternion(...a.quaternion)
   const offset = p.clone().sub(new Vector3(...a.flange)).applyQuaternion(q.clone().invert())
+  if (a.cell && b.cell) {
+    const { boundary, waypoints = [] } = a.cell
+    if (boundary === 'park' || boundary === 'angle' || boundary === 'unchecked') {
+      // Display the table indexing alone. Never invent a cross-part TCP path.
+      return { ...a, time, externalAxisDeg: a.externalAxisDeg + t * (b.externalAxisDeg - a.externalAxisDeg) }
+    }
+    const path = [a.cell.joints, ...waypoints, b.cell.joints]
+    const u = t * (path.length - 1), index = Math.min(Math.floor(u), path.length - 2)
+    const joints = path[index].map((v, axis) => v + (path[index + 1][axis] - v) * (u - index))
+    if (boundary) return { ...a, time, cell: { ...a.cell, joints } }
+    a = { ...a, cell: { ...a.cell, joints } }
+  }
   p.lerp(new Vector3(...b.position), t)
   q.slerp(new Quaternion(...b.quaternion), t)
   return { ...a, ...geometry(p, q, offset), time }
@@ -140,6 +152,7 @@ export function sampleMotion(motion: Motion, seconds: number): Pose {
 /** EPS planning coordinates use the aligned mesh bounding-box centre as origin.
  * Omit centerMm only when the input already uses that origin. */
 export function exportEps(motion: Motion, centerMm: Vec3 = [0, 0, 0]) {
+  if (motion.poses.some(p => p.cell)) throw new Error('变位机编排含未核验的转场，不能导出为连续 EPS 轨迹')
   const center = vector(centerMm, '网格中心')
   const { poses } = motion
   if (poses.length < 2 || poses.length > 100_000) throw new Error('EPS 只接受 2 至 100000 个位姿')

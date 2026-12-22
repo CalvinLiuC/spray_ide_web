@@ -49,6 +49,12 @@ export interface Pose {
   point: number
   flange: Vec3
   externalAxisDeg: number
+  cell?: {
+    segment: string
+    joints: number[]
+    boundary?: 'direct' | 'retreat' | 'park' | 'angle' | 'unchecked'
+    waypoints?: number[][]
+  }
 }
 export interface Motion {
   poses: Pose[]
