@@ -1,6 +1,7 @@
 import { defineConfig, type Plugin } from 'vite'
 import { request } from 'node:http'
 import type { Connect } from 'vite'
+import { cellGateway } from './bridge/gateway.ts'
 
 // Only forward the five SprayLM v1 operations to a local service or SSH tunnel.
 // The browser never supplies the upstream URL or any upstream credentials.
@@ -51,10 +52,11 @@ export function gateway(port: number): Connect.NextHandleFunction {
 }
 
 const api = gateway(Number(process.env.SPRAY_PORT ?? 18765))
+const cell = cellGateway()
 const plugin: Plugin = {
   name: 'spraylm-local',
-  configureServer(server) { server.middlewares.use(api) },
-  configurePreviewServer(server) { server.middlewares.use(api) },
+  configureServer(server) { server.middlewares.use(cell).use(api) },
+  configurePreviewServer(server) { server.middlewares.use(cell).use(api) },
 }
 export default defineConfig({
   base: './',

@@ -1,0 +1,6 @@
+numpy==2.4.3
+scipy==1.17.1
+trimesh==4.12.2
+rtree==1.4.1
+# Optional for planning, required for mesh collision checks.
+python-fcl==0.7.0.11
