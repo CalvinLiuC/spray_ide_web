@@ -140,15 +140,24 @@ async function readPlan(req: IncomingMessage) {
   } catch { throw invalid }
 }
 
+const stages = ['prepare', 'validate', 'transitions', 'parking', 'routes', 'finish'] as const
+type Progress = { stage: 'idle' | typeof stages[number] }
+
+function timeoutSeconds() {
+  const raw = process.env.SPRAYBOT_PLAN_TIMEOUT_SEC ?? ''
+  const value = Number(raw)
+  return /^\d+$/.test(raw) && value >= 60 && value <= 3600 ? value : 900
+}
+
 // Killing a Python process bypasses TemporaryDirectory.__exit__. Give it an
 // isolated parent and reclaim only that exact directory after the child closes.
-async function planner(python: string, root: string, stdin: string, res: ServerResponse) {
+async function planner(python: string, root: string, stdin: string, res: ServerResponse, progress: Progress) {
   const parent = await realpath(tmpdir())
   const dir = await mkdtemp(join(parent, 'spray-cell-plan-'))
   const created = await lstat(dir, { bigint: true })
   try {
     if (res.destroyed) throw new Failure(499, '已停止规划')
-    return await launch(python, root, stdin, res, dir)
+    return await launch(python, root, stdin, res, dir, progress)
   } finally {
     try {
       const current = await lstat(dir, { bigint: true })
@@ -162,24 +171,39 @@ async function planner(python: string, root: string, stdin: string, res: ServerR
   }
 }
 
-function launch(python: string, root: string, stdin: string, res: ServerResponse, dir: string): Promise<Buffer> {
+function launch(python: string, root: string, stdin: string, res: ServerResponse, dir: string, progress: Progress): Promise<Buffer> {
   return new Promise((resolvePlan, reject) => {
+    const seconds = timeoutSeconds()
+    const limit = seconds % 60 === 0 ? (seconds / 60) + ' 分钟' : seconds + ' 秒'
     const child = childProcess.spawn(python, ['-B', 'bridge/plan.py', root], {
       windowsHide: true, shell: false,
-      env: { ...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8', TMP: dir, TEMP: dir, TMPDIR: dir },
+      env: {
+        ...process.env, SPRAYBOT_PLAN_TIMEOUT_SEC: String(seconds),
+        PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8', TMP: dir, TEMP: dir, TMPDIR: dir,
+      },
     })
     const output: Buffer[] = []
-    let failure: Failure | undefined, bytes = 0, stderr = ''
+    let failure: Failure | undefined, bytes = 0, partial = '', lastError = ''
     const stop = (error: Failure) => {
       failure ??= error
       if (!child.killed) child.kill('SIGKILL')
     }
     const disconnect = () => stop(new Failure(499, '已停止规划'))
-    const timer = setTimeout(() => stop(new Failure(504, '本机规划超过 5 分钟，已停止')), 300_000)
+    const timer = setTimeout(() => stop(new Failure(504, '本机规划超过 ' + limit + '，已停止')), seconds * 1000)
     res.once('close', disconnect)
     child.on('error', () => { failure ??= new Failure(503, '无法启动规划进程，请检查 SPRAYBOT_PYTHON') })
     child.stdin.on('error', () => { /* An early process exit can close stdin first. */ })
-    child.stderr.setEncoding('utf8').on('data', chunk => { stderr = (stderr + chunk).slice(-4096) })
+    // Pipe chunks may split a stage line or contain several lines. Keep stderr private.
+    function readLine(line: string) {
+      const stage = stages.find(name => line === 'SPRAY_STAGE:' + name)
+      if (stage) progress.stage = stage
+      else if (line.trim() && !line.includes('SPRAY_STAGE')) lastError = line.trim()
+    }
+    child.stderr.setEncoding('utf8').on('data', (chunk: string) => {
+      const lines = (partial + chunk).split(/[\r\n]/)
+      partial = lines.pop()!.slice(0, 4096)
+      lines.forEach(readLine)
+    })
     child.stdout.on('data', (chunk: Buffer) => {
       if (failure) return
       bytes += chunk.length
@@ -191,8 +215,8 @@ function launch(python: string, root: string, stdin: string, res: ServerResponse
       res.removeListener('close', disconnect)
       if (failure) return reject(failure)
       if (code !== 0) {
-        const line = stderr.trim().split(/[\r\n]/).at(-1)?.trim() ?? ''
-        const safe = line && !/[\\/\x00-\x1f]/.test(line) ? line.slice(0, 200) : '本机规划失败，请检查依赖、资产和轨迹'
+        readLine(partial)
+        const safe = lastError && !/[\\/\x00-\x1f]/.test(lastError) ? lastError.slice(0, 200) : '本机规划失败，请检查依赖、资产和轨迹'
         return reject(new Failure(422, safe))
       }
       const raw = Buffer.concat(output)
@@ -210,7 +234,7 @@ export function cellGateway(options: { root?: string; python?: string } = {}): C
   const root = resolve(options.root ?? process.env.SPRAYBOT_ROOT ?? roots.find(p => existsSync(join(p, scenes))) ?? roots[0])
   const venv = ['.venv/Scripts/python.exe', '.venv/bin/python'].find(p => existsSync(p))
   const python = options.python ?? process.env.SPRAYBOT_PYTHON ?? (venv ? resolve(venv) : 'python')
-  let busy = false
+  const progress: Progress = { stage: 'idle' }
   return async (req, res, next) => {
     const route = req.url ?? ''
     if (!route.startsWith('/cell/')) return next()
@@ -232,16 +256,18 @@ export function cellGateway(options: { root?: string; python?: string } = {}): C
         res.end(bytes)
       } else if (req.method === 'GET' && route === '/cell/config') {
         res.end(JSON.stringify(await config(root)))
+      } else if (req.method === 'GET' && route === '/cell/progress') {
+        res.end(JSON.stringify({ stage: progress.stage }))
       } else if (req.method === 'POST' && route === '/cell/plan') {
-        if (busy) throw new Failure(409, '本机规划正在运行')
-        busy = true
+        if (progress.stage !== 'idle') throw new Failure(409, '本机规划正在运行')
+        progress.stage = 'prepare'
         try {
           const input = await readPlan(req)
           if (input.pointsSha256 !== (await config(root)).pointsSha256) {
             throw new Failure(409, '规划仅支持已绑定的椅子样例点云')
           }
-          if (!res.destroyed) res.end(await planner(python, root, JSON.stringify(input), res))
-        } finally { busy = false }
+          if (!res.destroyed) res.end(await planner(python, root, JSON.stringify(input), res, progress))
+        } finally { progress.stage = 'idle' }
       } else throw new Failure(404, '未知工位接口')
     } catch (e) {
       if (res.destroyed) return

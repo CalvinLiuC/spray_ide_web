@@ -64,7 +64,8 @@ async function fixture(t: TestContext, empty = false) {
   const plan = (value: unknown, signal?: AbortSignal) => get('/cell/plan', {
     method: 'POST', headers: { origin: url, 'content-type': 'application/json' }, body: JSON.stringify(value), signal,
   })
-  return { root, get, write, plan }
+  const progress = async () => (await get('/cell/progress')).json()
+  return { root, get, write, plan, progress }
 }
 
 test('cell config returns the bound model and local translation without filesystem paths', async t => {
@@ -98,6 +99,9 @@ test('cell routes require local origin, fixed assets and an actual delivery', as
   assert.ok(!(await config.text()).includes(root))
   assert.equal((await get('/cell/config', { headers: { origin: 'http://localhost:1' } })).status, 403)
   assert.equal((await get('/cell/config', { headers: { 'sec-fetch-site': 'cross-site' } })).status, 403)
+  assert.equal((await get('/cell/progress', { headers: { origin: 'http://localhost:1' } })).status, 403)
+  assert.equal((await get('/cell/progress', { method: 'POST' })).status, 404)
+  assert.equal((await get('/cell/progress?debug=1')).status, 404)
   await write('robotsim/assets/GR6100-1700-1/tool_private.obj', 'private')
   await write('robotsim/assets/GR6100-1700-1/workrange.obj', 'private')
   for (const path of ['workrange.obj', 'tool_private.obj', 'tool.obj?file=config.json', '..%2fscene.json', 'metadata.json']) {
@@ -133,19 +137,21 @@ test('reject invalid digests, request keys, counts and vectors before starting a
 })
 
 test('planner has fixed arguments, JSON stdin and a sanitized last error line', async t => {
-  const { plan, root } = await fixture(t)
+  const { plan, root, progress } = await fixture(t)
   const run = childProcess.spawn
   const scripts = [
     "process.stdin.pipe(process.stdout)",
     "process.stdin.pipe(process.stdout)",
-    "console.error('ignored'); console.error('轨迹不可达'); process.exitCode = 1",
+    "console.error('轨迹不可达'); console.error('SPRAY_STAGE:finish'); process.exitCode = 1",
     "console.error('/private/delivery/config.json'); process.exitCode = 1",
+    "process.stderr.write('SPRAY_STAGE:internal'); process.exitCode = 1",
     "console.log('not JSON')",
   ]
   const mock = t.mock.method(childProcess, 'spawn', () => run(process.execPath, ['-e', scripts.shift()!], { windowsHide: true }))
   const result = await plan(body)
   assert.equal(result.status, 200)
   assert.deepEqual(await result.json(), body)
+  assert.deepEqual(await progress(), { stage: 'idle' })
   const configured = { ...body, parkFlange: [604.5, -80, 0] }
   assert.deepEqual(await (await plan(configured)).json(), configured)
   assert.deepEqual(mock.mock.calls[0].arguments.slice(0, 2), ['fixture-python', ['-B', 'bridge/plan.py', root]])
@@ -153,11 +159,15 @@ test('planner has fixed arguments, JSON stdin and a sanitized last error line', 
   const hidden = await plan(body)
   assert.equal(hidden.status, 422)
   assert.ok(!(await hidden.text()).includes('private'))
+  const malformed = await plan(body)
+  assert.equal(malformed.status, 422)
+  assert.doesNotMatch(await malformed.text(), /SPRAY_STAGE|internal/)
   assert.equal((await plan(body)).status, 502)
+  assert.deepEqual(await progress(), { stage: 'idle' })
 })
 
-test('planner is exclusive and terminates promptly on disconnect', { timeout: 6000 }, async t => {
-  const { plan } = await fixture(t)
+test('only allowlisted planner stages are public, and disconnect releases the task', { timeout: 6000 }, async t => {
+  const { plan, progress } = await fixture(t)
   const run = childProcess.spawn
   let ready!: () => void
   const spawned = new Promise<void>(resolve => { ready = resolve })
@@ -172,9 +182,56 @@ test('planner is exclusive and terminates promptly on disconnect', { timeout: 60
   const pending = plan(body, controller.signal)
   await spawned
   const closed = once(child, 'close')
+  assert.deepEqual(await progress(), { stage: 'prepare' })
+  child.stderr!.emit('data', 'SPRAY_STA')
+  child.stderr!.emit('data', 'GE:validate\r\nSPRAY_STAGE:transitions\nSPRAY_STAGE:parking\n')
+  assert.deepEqual(await progress(), { stage: 'parking' })
+  child.stderr!.emit('data', 'SPRAY_STAGE:idle\nSPRAY_STAGE:/private/plan\nlog SPRAY_STAGE:finish\n')
   assert.equal((await plan(body)).status, 409)
+  assert.deepEqual(await progress(), { stage: 'parking' })
+  child.stderr!.emit('data', 'SPRAY_STAGE:rou')
+  child.stderr!.emit('data', 'tes\n')
+  assert.deepEqual(await progress(), { stage: 'routes' })
   controller.abort()
   await assert.rejects(pending, { name: 'AbortError' })
   await closed
   assert.ok(child.killed)
+  // The gateway releases its lock after the planning scratch directory is reclaimed.
+  for (let i = 0; i < 50 && (await progress()).stage !== 'idle'; i++) {
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  assert.deepEqual(await progress(), { stage: 'idle' })
+})
+
+test('planner timeout uses validated seconds for both the child and HTTP 504', { timeout: 10000 }, async t => {
+  const { plan, progress } = await fixture(t)
+  const key = 'SPRAYBOT_PLAN_TIMEOUT_SEC'
+  const original = process.env[key]
+  t.after(() => {
+    if (original === undefined) delete process.env[key]
+    else process.env[key] = original
+  })
+  const run = childProcess.spawn
+  const seen: string[] = []
+  t.mock.method(childProcess, 'spawn', (_cmd: string, _args: string[], options: childProcess.SpawnOptions) => {
+    seen.push(options.env![key]!)
+    return run(process.execPath, ['-e', "setTimeout(() => console.log('{}'), 500)"], { windowsHide: true })
+  })
+  // Accelerate only the expected hard timeout, leaving request and cleanup timers alone.
+  const schedule = globalThis.setTimeout
+  let expected = 0
+  t.mock.method(globalThis, 'setTimeout', (fn: () => void, delay: number, ...args: unknown[]) =>
+    schedule(fn, delay === expected ? 5 : delay, ...args))
+  for (const [input, seconds] of [[undefined, 900], ['59', 900], ['3601', 900], ['90.5', 900],
+    ['60', 60], ['125', 125], ['3600', 3600]] as const) {
+    if (input === undefined) delete process.env[key]
+    else process.env[key] = input
+    expected = seconds * 1000
+    const response = await plan(body)
+    assert.equal(response.status, 504)
+    assert.equal(seen.at(-1), String(seconds))
+    const limit = seconds % 60 ? seconds + ' 秒' : (seconds / 60) + ' 分钟'
+    assert.deepEqual(await response.json(), { error: '本机规划超过 ' + limit + '，已停止' })
+    assert.deepEqual(await progress(), { stage: 'idle' })
+  }
 })

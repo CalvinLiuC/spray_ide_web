@@ -17,6 +17,19 @@ CHAIR_SHA = "25f27c537996fd7bacabe0f73b2ccb77b9d55cf25c3f5d8df0054d7aeab8b3ba"
 MAX_BYTES = 16 * 1024 * 1024
 
 
+def stage(name):
+    print("SPRAY_STAGE:" + name, file=sys.stderr, flush=True)
+
+
+def plan_budget():
+    raw = os.environ.get("SPRAYBOT_PLAN_TIMEOUT_SEC", "")
+    seconds = int(raw) if raw.isascii() and raw.isdecimal() and len(raw) <= 8 else 900
+    if not 60 <= seconds <= 3600:
+        seconds = 900
+    # Finish partial route reports before the gateway terminates the worker.
+    return seconds - min(20, seconds // 10)
+
+
 def read(path):
     return json.loads(path.read_bytes())
 
@@ -104,17 +117,26 @@ def destination_indices(model, plan):
 
 
 def validate(directory, scene, screening):
-    from validator import validate as check
+    import validator
 
     # Use the exact supplied Tool3 joint path even when optional FCL is missing.
     path = directory / "planned-poses.json"
     try:
-        import fcl  # noqa: F401
-        report = check(path, scene, joint_sample_deg=1.)
+        import fcl
+        if __package__:
+            from .native import filtered_pairs
+        else:
+            from native import filtered_pairs
+        try:
+            with filtered_pairs(validator, fcl):
+                report = validator.validate(path, scene, joint_sample_deg=1.)
+        except (AttributeError, KeyError, TypeError):
+            # A different installation may expose a different FCL API.
+            report = validator.validate(path, scene, joint_sample_deg=1.)
     except Exception as exc:
         screening.append(f"FCL 网格碰撞未检查（{type(exc).__name__}），仅复核运动学")
         without_mesh = {k: v for k, v in scene.items() if k not in ("workpiece_mesh", "turntable_mesh")}
-        report = check(path, without_mesh)
+        report = validator.validate(path, without_mesh)
     checks = report["checks"]
     collisions = checks["collisions"]
     tested = collisions["status"] in ("pass", "fail")
@@ -174,15 +196,18 @@ def transfers(core, segments, cache, screening, scene, configured=None, use_fcl=
     import numpy as np
     from transition_planner import plan_transitions
     if __package__:
+        from .native import margin_index
         from .parking import StationBounds, choose_park
         from .routes import Routes
     else:
+        from native import margin_index
         from parking import StationBounds, choose_park
         from routes import Routes
 
     kin = core.kin()
     engine = ArmClearance(kin, tool_parts=flange_parts(core), cache=cache)
-    tree = engine.make_tree(core.load_scan())  # already rotated by mount_yaw_deg
+    full_tree = engine.make_tree(core.load_scan())  # already rotated by mount_yaw_deg
+    tree = margin_index(engine, full_tree, core.COLLISION_MARGIN)
     origin = np.asarray(segments[0]["origin"])
     station_bounds = StationBounds(scene)
     routes = Routes(core, engine, tree, origin, station_bounds, use_fcl)
@@ -209,26 +234,32 @@ def transfers(core, segments, cache, screening, scene, configured=None, use_fcl=
     returns = sum(item["mode"] == "park" for item in report)
     screening.append(f"同角度直连 {direct}、退枪 {retreat}、需经泊位 {returns}，"
                      f"换角 {len(report)-direct-retreat-returns} 处")
-    park = choose_park(core, engine, tree, origin, configured, station=station_bounds)
+    stage("parking")
+    park = choose_park(core, engine, full_tree, origin, configured, station=station_bounds)
     if park is None:
         screening.append("未找到通过采样检查的泊位，跳过回泊和换角路径")
         return report, None
     source = {"configured": "指定泊位", "default": "交大预设", "search": "首选泊位未通过，已自动搜索"}[park["source"]]
     screening.append(f"{source}。每 5° 采样一圈，最小工件间隙下界 {park['workpieceMm']:.1f} mm，"
                      f"工装自间隙下界 {park['selfMm']:.1f} mm")
+    stage("routes")
     routes.attach(segments, qs, report, park, screening, deadline)
     return report, park
 
 
 def run(root, raw):
-    # Leave time to serialize partial results before the gateway's 300 s kill.
-    deadline = monotonic() + 280
+    deadline = monotonic() + plan_budget()
+    stage("prepare")
     model = request(raw, root)
     station_input = station(root)
     sys.path.insert(0, str(root / "robotsim/validation"))
     import numpy as np
     import spraylm_replay as replay
     from capsule_collision import ArmClearance
+    if __package__:
+        from .native import planning_kinematics, prepare_engine
+    else:
+        from native import planning_kinematics, prepare_engine
 
     core = replay.core
     with tempfile.TemporaryDirectory(prefix="spray-plan-") as temp:
@@ -236,7 +267,8 @@ def run(root, raw):
         cache = out / "link-capsules.npz"
         # The native default writes its fitted capsules under robotsim/.cache.
         # Keep even that cache within this request's disposable directory.
-        core._CACHE["coll_engine"] = ArmClearance(core.kin(), cache=cache)
+        core._CACHE["kin"] = planning_kinematics(core.GR6100Kin)
+        core._CACHE["coll_engine"] = prepare_engine(core, ArmClearance, cache)
         write(out / "source.json", model)
         write(out / "scene.json", station_input)
         replay.prepare(out / "source.json", out / "scene.json", out)
@@ -250,6 +282,7 @@ def run(root, raw):
             screening.append(f"抽稀或拆段后未直接保留 {meta['source_points']-meta['represented_points']} 个源点")
         if meta["fully_dropped"] or meta["dropped"]:
             screening.append(f"未编入的源段 {meta['fully_dropped']}，不可达点 {sum(map(len, meta['dropped'].values()))} 个")
+        stage("validate")
         issues, tested = validate(out, scene, screening)
         segments = []
         origins = scene["base_from_workpiece_by_stroke"]
@@ -270,6 +303,7 @@ def run(root, raw):
                 flags.append("肘部接近奇异")
             by_id[key].append(dict(position=pose["position_mm"], quaternion=pose["quaternion_xyzw"],
                                     joints=np.degrees(q).tolist(), point=point, issues=flags))
+        stage("transitions")
         try:
             transitions, park = transfers(core, segments, cache, screening, scene, raw.get("parkFlange"), tested, deadline)
         except Exception as exc:
@@ -279,6 +313,7 @@ def run(root, raw):
                 segment.pop("exit", None)
             screening.append(f"段间过渡未检查（{type(exc).__name__}）")
         screening.append("转场仅做离散间隙筛查，未验证段间整机网格、连续扫掠及动力学，禁止下发")
+        stage("finish")
         return dict(segments=segments, retained=meta["represented_points"], sourceCount=meta["source_points"],
                     screening=screening, maxError=meta["max_tcp_residual_mm"], collisionChecked=tested,
                     **({"park": park} if park else {}),

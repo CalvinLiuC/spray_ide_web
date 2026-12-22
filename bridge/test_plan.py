@@ -32,11 +32,17 @@ def payload():
 def invoke(root, request):
     return subprocess.run(
         [sys.executable, "-B", str(Path(__file__).with_name("plan.py")), str(root)],
-        input=json.dumps(request).encode(), capture_output=True, timeout=300, check=False,
+        input=json.dumps(request).encode(), capture_output=True, timeout=plan.plan_budget()+30, check=False,
     )
 
 
 class TestBridge(unittest.TestCase):
+    def test_budget_follows_gateway_and_reserves_finish_time(self):
+        for value, seconds in [("60", 54), ("300", 280), ("900", 880), ("3600", 3580),
+                               ("", 880), ("59", 880), ("3601", 880), ("1.5", 880)]:
+            with patch.dict(os.environ, SPRAYBOT_PLAN_TIMEOUT_SEC=value):
+                self.assertEqual(plan.plan_budget(), seconds)
+
     def test_bad_cloud_fails_without_robot_installation(self):
         result = invoke(".", dict(payload(), pointsSha256="0" * 64))
         self.assertNotEqual(result.returncode, 0)
@@ -108,6 +114,10 @@ class TestBridge(unittest.TestCase):
         before = cache.stat().st_mtime_ns if cache.exists() else None
         outcome = invoke(root, dict(payload(), trajectory=data))
         self.assertEqual(outcome.returncode, 0, outcome.stderr.decode(errors="replace"))
+        stages = [line for line in outcome.stderr.decode(errors="replace").splitlines()
+                  if line.startswith("SPRAY_STAGE:")]
+        self.assertEqual([line.split(":")[1] for line in stages],
+                         ["prepare", "validate", "transitions", "parking", "routes", "finish"])
         self.assertEqual(cache.stat().st_mtime_ns if cache.exists() else None, before)
         result = json.loads(outcome.stdout)
         self.assertEqual(result["sourceCount"], data["point_count"])
