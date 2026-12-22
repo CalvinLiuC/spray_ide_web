@@ -28,10 +28,23 @@ npm run dev
 如已有兼容的 Python 环境，可用 `SPRAYBOT_PYTHON` 指定解释器路径。网关默认按 .venv 的 Windows、Unix 布局查找解释器，最后使用系统 python。启动服务前应完成环境配置。
 
 1. 顶栏「交大工位」载入 GR6100-1700-1、Tool3、相机支架、变位机和椅子。点云和已经导入的样件一致时，可确认保留当前轨迹。加载历史样件本身不会提交推理任务。
-2. 「首选泊位」三项留空时先检查交大预设。也可填写机器人基座系内的法兰 X、Y、Z，单位 mm。点击「RobotSim 编排」，直接使用历史轨迹或已生成的推理结果。首选位置不可达或间隙不足时自动搜索，面板会显示实际使用的泊位和来源。每次运行一个任务，网关超时为 5 分钟。
+2. 「首选泊位」三项留空时先检查交大预设。也可填写机器人基座系内的法兰 X、Y、Z，单位 mm。点击「RobotSim 编排」，直接使用历史轨迹或已生成的推理结果。首选位置不可达或间隙不足时自动搜索，面板会显示实际使用的泊位和来源。
 3. 点击角度按钮定位到该组首个喷涂点，拖动时间轴可查看关枪回泊、保持六轴静止换角、进枪的过程。首段从泊位出发，末段结束后回泊。缺失的路径标为未规划，关枪停留 0.5 秒后跳到下一已知姿态。无可用泊位时跳过分度动画。进出泊位按最大关节角变化量及 45°/s 显示，转台按 45°/s 显示，同角度直连或退枪过渡显示 1.2 秒。时长只供预览。
 4. 复算沉积只对开枪区间积分。切换到「检查复核」查看段内 FCL 相交、残差、源点保留量、泊位间隙与缺失路径的具体原因。工位模式只供离线诊断，不导出连续 EPS 轨迹。
 5. 修改喷涂速度后重新点击编排可复用本次会话的几何解。修改泊位或轨迹会触发重新计算。保存草稿保留首选泊位、实际结果和检查记录。重开草稿需先进入同一工位，恢复可编辑输入并重新编排。
+
+### 本机编排进度与超时
+
+每个本机网关同时运行一个编排任务。界面显示已用时间，每 3 秒通过同源的 `GET /cell/progress` 查询阶段，依次显示轨迹准备、关节与碰撞检查、段间过渡、泊位检查、进出泊位路径和结果整理。进度查询失败不会中止计算。点击「取消」可以停止当前任务。
+
+默认时限为 15 分钟。如需更改，启动前设置 `SPRAYBOT_PLAN_TIMEOUT_SEC`，单位为秒，支持 60 到 3600 的整数。例如在 PowerShell 中运行以下命令将时限设为 20 分钟。
+
+```powershell
+$env:SPRAYBOT_PLAN_TIMEOUT_SEC = '1200'
+npm run dev
+```
+
+进出泊位搜索会为返回结果预留最多 20 秒。搜索时间用尽时，已完成的路径可用于回放，其余路径标记为超时。若整个进程达到网关时限，网关会终止计算并返回 504。网关和 Python 都使用本机资源，编排过程不会上传轨迹或工位文件。
 
 ### 泊位检查与过渡路径
 
@@ -89,13 +102,13 @@ npm run test:ui
 可在装有交付物的机器上额外运行原生回归。浏览器测试使用本地历史轨迹，不会向外部服务上传数据。
 
 ```powershell
-.\.venv\Scripts\python.exe -B -m unittest bridge.test_plan bridge.test_parking bridge.test_routes
+.\.venv\Scripts\python.exe -B -m unittest bridge.test_plan bridge.test_parking bridge.test_routes bridge.test_native
 npm run build
 $env:TEST_SPRAYBOT = '1'
 npm run test:ui
 ```
 
-Python 测试默认覆盖输入校验、映射、泊位选择、台面边界和进退路径。设置 `SPRAYBOT_ROOT` 后还会完整计算一次历史轨迹。Web 侧的 [本地网关](bridge/gateway.ts) 与 [原生桥接](bridge/plan.py) 提供工位数据和编排，前端的 [工位时间轴](src/cell.ts) 与 [网格变换](src/cellScene.ts) 负责重放。
+Python 测试默认覆盖输入校验、映射、泊位选择、台面边界、进退路径和计算优化。设置 `SPRAYBOT_ROOT` 并安装 FCL 后还会完整计算一次历史轨迹，逐采样对比交付物和[本机优化](bridge/native.py)的碰撞部件对。Web 侧的 [本地网关](bridge/gateway.ts) 与 [原生桥接](bridge/plan.py) 提供工位数据和编排，前端的 [工位时间轴](src/cell.ts) 与 [网格变换](src/cellScene.ts) 负责重放。
 
 - [迁入 caramcraftsmanship 的说明](docs/integration.md) 描述宿主边界、挂载与清理、相机全量输入、消息隔离和构建方式。
 - [类型契约](src/types.ts)、[推理客户端](src/inference.ts)、[草稿](src/draft.ts) 负责数据边界。[工作台](src/studio.ts) 调度流程，[场景](src/scene.ts) 负责绘制。[运动](src/motion.ts)、[沉积](src/deposition.ts) 与 [机器人](src/robot.ts) 可独立测试。

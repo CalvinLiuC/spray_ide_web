@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import type { TestContext } from 'node:test'
+import { setImmediate as flush } from 'node:timers/promises'
 import { requestPlan, timeCell } from '../src/cell.ts'
 import type { CellConfig, NativePlan } from '../src/cell.ts'
 import { exportEps, sampleMotion } from '../src/motion.ts'
@@ -107,6 +109,95 @@ test('泊位请求只在手动填写时发送有限三维法兰坐标', async t 
     { trajectory: source, pointsSha256: config.pointsSha256 },
     { trajectory: source, pointsSha256: config.pointsSha256, parkFlange: [650, 0, 820] },
   ])
+})
+
+function progressFixture(t: TestContext, probe: (signal: AbortSignal) => Promise<Response>) {
+  t.mock.timers.enable({ apis: ['setInterval', 'setTimeout'] })
+  let now = 0, posts = 0
+  t.mock.method(performance, 'now', () => now)
+  const messages: string[] = [], urls: string[] = []
+  const controller = new AbortController()
+  let respond!: (r: Response) => void
+  const reply = new Promise<Response>(resolve => { respond = resolve })
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    urls.push(url)
+    if (url === '/cell/plan') {
+      posts++
+      return reply
+    }
+    return probe(init.signal!)
+  })
+  const pending = requestPlan(config, source, controller.signal, undefined, x => messages.push(x))
+  async function tick(ms: number) {
+    now += ms
+    t.mock.timers.tick(ms)
+    await flush()
+  }
+  return { messages, urls, controller, pending, respond, tick, posts: () => posts }
+}
+
+test('编排进度每 3 秒读取，未知、失联或空闲阶段不干扰主请求', async t => {
+  const steps = ['prepare', 'validate', 'transitions', 'parking', 'routes', 'finish', 'idle', 'unsupported']
+  const fixture = progressFixture(t, async () => {
+    if (!steps.length) throw new Error('进度接口不可用')
+    return Response.json({ stage: steps.shift() })
+  })
+  await fixture.tick(2000)
+  assert.deepEqual(fixture.urls, ['/cell/plan'])
+  assert.match(fixture.messages.at(-1)!, /已用 2 秒/)
+  await fixture.tick(1000)
+  assert.match(fixture.messages.at(-1)!, /准备工位.*3 秒/)
+  for (const text of ['检查关节', '段间过渡', '转台间隙', '进出泊位', '整理规划结果', '等待规划结果']) {
+    await fixture.tick(3000)
+    assert.ok(fixture.messages.at(-1)?.includes(text))
+  }
+  await fixture.tick(3000)
+  await fixture.tick(3000)
+  assert.match(fixture.messages.at(-1)!, /已用 27 秒/)
+  assert.ok(!fixture.messages.join('').includes('unsupported'))
+  assert.equal(fixture.urls.filter(url => url === '/cell/progress').length, 9)
+  assert.equal(fixture.posts(), 1)
+  fixture.respond(Response.json(plan()))
+  assert.deepEqual(await fixture.pending, plan())
+  const count = fixture.messages.length
+  await fixture.tick(6000)
+  assert.equal(fixture.messages.length, count)
+})
+
+for (const outcome of ['完成', '失败', '取消']) {
+  test('编排' + outcome + '时清理进度轮询并忽略迟到响应', async t => {
+    let signal!: AbortSignal, release!: (result: Response) => void
+    const delayed = new Promise<Response>(resolve => { release = resolve })
+    const fixture = progressFixture(t, async s => { signal = s; return delayed })
+    await fixture.tick(3000)
+    assert.equal(signal.aborted, false)
+    if (outcome === '取消') fixture.controller.abort()
+    if (outcome === '失败') fixture.respond(Response.json({ error: '编排异常' }, { status: 422 }))
+    else fixture.respond(Response.json(plan()))
+    if (outcome === '完成') await fixture.pending
+    if (outcome === '失败') await assert.rejects(fixture.pending, /编排异常/)
+    if (outcome === '取消') await assert.rejects(fixture.pending, { name: 'AbortError' })
+    assert.equal(signal.aborted, true)
+    const count = fixture.messages.length
+    release(Response.json({ stage: 'parking' }))
+    await fixture.tick(6000)
+    assert.equal(fixture.messages.length, count)
+    assert.deepEqual(fixture.urls, ['/cell/plan', '/cell/progress'])
+  })
+}
+
+test('迟缓的进度接口不会并发或阻止编排完成', async t => {
+  let slow!: AbortSignal
+  const fixture = progressFixture(t, signal => {
+    slow = signal
+    return new Promise(() => {})
+  })
+  await fixture.tick(3000)
+  await fixture.tick(6000)
+  assert.equal(slow.aborted, true)
+  assert.deepEqual(fixture.urls, ['/cell/plan', '/cell/progress'])
+  fixture.respond(Response.json(plan()))
+  await fixture.pending
 })
 
 test('首尾经过泊位，换角仅转台移动，分组与风险记录落在喷涂段', () => {

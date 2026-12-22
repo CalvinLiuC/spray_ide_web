@@ -90,10 +90,72 @@ export async function loadCell(signal: AbortSignal) {
   return { config, mesh, cloud, trajectory }
 }
 
-export async function requestPlan(config: CellConfig, trajectory: Trajectory, signal: AbortSignal, parkFlange?: Vec3): Promise<NativePlan> {
+const stages = new Map([
+  ['prepare', '准备工位与喷涂轨迹'],
+  ['validate', '检查关节与碰撞'],
+  ['transitions', '规划段间过渡'],
+  ['parking', '检查泊位与转台间隙'],
+  ['routes', '规划进出泊位路径'],
+  ['finish', '整理规划结果'],
+  ['idle', '等待规划结果'],
+])
+
+// Progress is advisory. A slow or older gateway must not delay the plan POST.
+function monitorPlan(signal: AbortSignal, show: (message: string) => void) {
+  const started = performance.now()
+  let label = '正在编排轨迹', ticks = 0, stopped = false
+  let pending: AbortController | undefined
+  let deadline: ReturnType<typeof setTimeout> | undefined
+  function publish() {
+    if (!stopped) show('RobotSim · ' + label + ' · 已用 ' + Math.floor((performance.now() - started) / 1000) + ' 秒')
+  }
+  async function poll() {
+    if (stopped || pending) return
+    const probe = new AbortController()
+    pending = probe
+    deadline = setTimeout(() => probe.abort(), 2500)
+    try {
+      const response = await request('progress', probe.signal)
+      const stage = stages.get((await response.json())?.stage)
+      if (!probe.signal.aborted && !stopped && stage && stage !== label) {
+        label = stage
+        publish()
+      }
+    } catch {
+      // Keep displaying elapsed time if this optional endpoint is unavailable.
+    } finally {
+      clearTimeout(deadline)
+      pending = undefined
+    }
+  }
+  const timer = setInterval(() => {
+    publish()
+    if (++ticks % 3 === 0) void poll()
+  }, 1000)
+  function stop() {
+    stopped = true
+    clearInterval(timer)
+    clearTimeout(deadline)
+    pending?.abort()
+    signal.removeEventListener('abort', stop)
+  }
+  signal.addEventListener('abort', stop, { once: true })
+  return stop
+}
+
+export async function requestPlan(config: CellConfig, trajectory: Trajectory, signal: AbortSignal,
+  parkFlange?: Vec3, onProgress?: (message: string) => void): Promise<NativePlan> {
   if (parkFlange !== undefined && !numbers(parkFlange, 3)) throw new Error('请输入有效的泊位法兰坐标')
-  const response = await request('plan', signal, { trajectory, pointsSha256: config.pointsSha256, parkFlange })
-  return response.json()
+  signal.throwIfAborted()
+  const stop = onProgress && monitorPlan(signal, onProgress)
+  try {
+    const response = await request('plan', signal, { trajectory, pointsSha256: config.pointsSha256, parkFlange })
+    const result = await response.json()
+    signal.throwIfAborted()
+    return result
+  } finally {
+    stop?.()
+  }
 }
 
 const close = (a: Vec3, b: Vec3) => numbers(a, 3) && a.every((v, i) => Math.abs(v - b[i]) < .001)

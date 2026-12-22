@@ -506,17 +506,10 @@ export function mountSpray(root: HTMLElement, options: StudioOptions = {}) {
       const message = 'RobotSim 正在编排轨迹、检查泊位与过渡路径…'
       return run(message, async signal => {
         closeDocks()
-        const started = performance.now()
-        const timer = window.setInterval(() => {
-          if (!disposed && !signal.aborted) note(message + ' ' + Math.floor((performance.now() - started) / 1000) + ' s', false, true)
-        }, 1000)
-        let answer: NativePlan
-        try {
-          answer = cached?.path === path && cached.parkKey === parkKey
-            ? cached.plan : await requestPlan(config, path, signal, parkFlange)
-        } finally {
-          window.clearInterval(timer)
-        }
+        const answer = cached?.path === path && cached.parkKey === parkKey
+          ? cached.plan : await requestPlan(config, path, signal, parkFlange, label => {
+            if (!disposed && busy?.signal === signal && !signal.aborted) note(label, false, true)
+          })
         signal.throwIfAborted()
         const timed = timeCell(config, path, answer, speed)
         invalidateMotion()

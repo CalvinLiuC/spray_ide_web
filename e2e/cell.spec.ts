@@ -4,7 +4,9 @@ import type { Pose } from '../src/types.ts'
 
 test('交大椅子工位使用本地原生编排、四角度回放、网格检查和相对沉积', async ({ page }, info) => {
   test.skip(process.env.TEST_SPRAYBOT !== '1', '需要本机交付物、Python 依赖和 FCL')
-  test.setTimeout(360000)
+  const seconds = Number(process.env.SPRAYBOT_PLAN_TIMEOUT_SEC)
+  const limit = (Number.isInteger(seconds) && seconds >= 60 && seconds <= 3600 ? seconds : 900) * 1000
+  test.setTimeout(limit + 90000)
   const faults: string[] = []
   page.on('pageerror', error => faults.push(error.message))
   await page.route('**/api/**', route => route.abort())
@@ -14,9 +16,12 @@ test('交大椅子工位使用本地原生编排、四角度回放、网格检�
   await expect(page.locator('#frame')).toBeDisabled()
   await expect(page.locator('#toolInfo')).toContainText('Tool3')
   await expect(page.locator('#motionStats')).toBeEmpty()
-  const answer = page.waitForResponse(r => r.url().endsWith('/cell/plan'), { timeout: 310000 })
+  const answer = page.waitForResponse(r => r.url().endsWith('/cell/plan'), { timeout: limit + 10000 })
+  const started = Date.now()
   await page.locator('#plan').click()
+  await expect(page.locator('#toast')).toContainText('已用', { timeout: 10000 })
   const response = await answer
+  console.log('RobotSim 本机编排耗时 ' + (Date.now() - started) / 1000 + ' s')
   if (!response.ok()) throw new Error((await response.text()).slice(0, 320))
   console.log((await response.json()).screening.slice(-5).join('\n'))
   await expect(page.locator('#angleGroups button')).toHaveCount(4)
