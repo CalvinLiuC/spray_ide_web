@@ -118,6 +118,10 @@ details[open] summary::after{content:"－"}
 .stats div{display:flex;align-items:center;justify-content:space-between;gap:5px;padding:4px 0;color:var(--sub);font-size:12px}
 .stats strong{font-weight:600;color:var(--ink)}
 #issues{max-height:125px;overflow:auto;margin-top:6px}
+.readout{margin-top:14px;white-space:pre-wrap;font-size:12px;color:var(--sub)}
+.readout strong{display:block;font-weight:500}
+.readout span{display:inline-block;width:33.33%;color:var(--ink);margin-top:4px}
+.readout .warning{color:#a75123}
 #issues button{text-align:left;width:100%;padding:6px;color:#a75123;white-space:normal;justify-content:start;height:auto;font-size:12px}
 #review{font-size:12px;white-space:pre-line;overflow-wrap:anywhere;color:#465569;line-height:1.9}
 footer{height:30px;flex:none;background:#f8fafc;gap:21px;border-top:1px solid var(--line);padding:0 18px;font-size:11px;color:#60708a;white-space:nowrap;overflow:hidden}

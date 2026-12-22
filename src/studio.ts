@@ -32,7 +32,21 @@ export function mountSpray(root: HTMLElement, options: StudioOptions = {}) {
   const button = (id: string) => $<HTMLButtonElement>('#' + id)
   const frame = $<HTMLInputElement>('#frame')
   const file = $<HTMLInputElement>('#file')
-  const scene = createScene($('.viewport'))
+  const scene = createScene($('.viewport'), sample => {
+    const info = $('#angles')
+    info.hidden = !sample
+    if (!sample) return
+    const status = document.createElement('strong')
+    status.textContent = '最近采样 ' + sample.time.toFixed(2) + ' s · ' +
+      (sample.issues.length ? sample.issues.join('、') : '候选关节角')
+    status.classList.toggle('warning', sample.issues.length > 0)
+    info.replaceChildren(status)
+    sample.joints.forEach((angle, index) => {
+      const el = document.createElement('span')
+      el.textContent = 'J' + (index + 1) + '  ' + angle.toFixed(1) + '°'
+      info.append(el)
+    })
+  })
   const player = createPlayer($, scene.move)
   const layers = { surface: true, paths: true, arrows: true, travel: true, grid: true, arm: true }
   const controls = fields($, depositOnly => {
@@ -235,10 +249,16 @@ export function mountSpray(root: HTMLElement, options: StudioOptions = {}) {
       ['已查位姿', String(report.samples.length)], ['有风险采样', String(problems.length)], ['跳过采样', String(report.skipped)],
     ] : [])
     $('#issues').replaceChildren()
-    for (const issue of problems.slice(0, 50)) {
+    for (const issue of problems) {
       const el = document.createElement('button')
       el.textContent = issue.time.toFixed(2) + ' s · ' + issue.issues.join('、')
-      el.onclick = () => { select(-1); player.seek(issue.time) }
+      el.onclick = () => {
+        layers.arm = true
+        $<HTMLInputElement>('#layerMenu [name=arm]').checked = true
+        select(-1)
+        scene.fit()
+        player.seek(issue.time)
+      }
       $('#issues').append(el)
     }
     $('#review').textContent = [

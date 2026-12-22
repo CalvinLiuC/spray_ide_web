@@ -45,6 +45,11 @@ test('编排、沉积、虚拟检查、EPS 与复核草稿往返，改变参数�
   await page.locator('#toCheck').click()
   await page.locator('#check').click()
   await expect(page.locator('#checks')).toContainText('已查位姿')
+  await expect(page.locator('#angles span')).toHaveCount(6)
+  await expect(page.locator('#angles')).toContainText('最近采样')
+  await page.locator('#time').press('End')
+  await expect(page.locator('#point')).toContainText('已结束')
+  await expect(page.locator('#angles')).not.toContainText('最近采样 0.00 s')
   await page.locator('#confirm').click()
   await page.locator('textarea').fill('另需现场工位复核')
   await page.locator('[value=yes]').click()
@@ -72,7 +77,7 @@ test('编排、沉积、虚拟检查、EPS 与复核草稿往返，改变参数�
   await expect(page.locator('[name=width]')).toHaveValue('240')
 })
 
-test('真实 NPY 格式与五接口协议，浏览器测试不会上传到外部服务', async ({page}) => {
+test('真实 NPY 格式与推理回执，浏览器测试不会上传到外部服务', async ({page}) => {
   const jobId = '55555555-abcd-abcd-abcd-111111111111'
   const digest = (data: string | Buffer) => createHash('sha256').update(data).digest('hex')
   const body = JSON.stringify(response)

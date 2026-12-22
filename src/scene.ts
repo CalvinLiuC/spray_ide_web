@@ -83,7 +83,7 @@ function nozzle() {
   return { group, cone }
 }
 
-export function createScene(element: HTMLElement) {
+export function createScene(element: HTMLElement, showSample: (sample?: RobotReport['samples'][number]) => void) {
   const renderer = new T.WebGLRenderer({ antialias: true, alpha: true })
   renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2))
   renderer.domElement.setAttribute('aria-label', '三维喷涂场景')
@@ -157,10 +157,12 @@ export function createScene(element: HTMLElement) {
         if (samples[mid].time <= pose.time) i = mid
         else j = mid - 1
       }
+      if (i + 1 < samples.length && samples[i + 1].time - pose.time < pose.time - samples[i].time) i++
       const sample = samples[i]
       if (sample !== lastSample) {
         clear(arm)
         lastSample = sample
+        showSample(sample)
         const coords: number[] = []
         sample.links.forEach((p, k) => {
           if (k) coords.push(...sample.links[k - 1], ...p)
@@ -170,7 +172,7 @@ export function createScene(element: HTMLElement) {
         })
         if (coords.length) arm.add(lines(coords, sample.issues.length ? 0xcb6534 : 0x56728b, 12))
       }
-    }
+    } else showSample()
     render()
   }
   function update(next: ViewData, reset = false) {
@@ -188,6 +190,9 @@ export function createScene(element: HTMLElement) {
         const grid = new T.GridHelper(step * 40, 40, 0xbacadb, 0xd6e0eb)
         grid.rotation.x = Math.PI / 2
         grid.position.set(center.x, center.y, cloud.min[2] - span * .05)
+        grid.material.transparent = true
+        grid.material.opacity = .7
+        grid.material.depthWrite = false
         body.add(grid)
       }
       if (deposit) body.add(pointSurface(deposit.xyz, deposit))
